@@ -1,0 +1,71 @@
+/// Error types for ASHRAE 135 BACnet binary wire decoding and encoding.
+namespace bacnet_wire
+
+/// Wire protocol, framing, NPDU/APDU, ASN.1 tag, service, and encoding errors.
+@derive(Copy, Eq, Show)
+pub enum BacnetError {
+    /// Input ended before the required number of bytes were available.
+    Truncated { needed: u64, available: u64 }
+    /// BVLC type byte is not `0x81` (BACnet/IP).
+    InvalidBvlcType { bvlc_type: u8 }
+    /// Unrecognized BVLC function code (outside `0x00..=0x0C`).
+    InvalidBvlcFunction { function: u8 }
+    /// BVLC frame length is `< 4`, smaller than function minimum, or mismatches input.
+    InvalidBvlcLength { length: u16 }
+    /// NPDU protocol version byte is not `0x01`.
+    InvalidNpduVersion { version: u8 }
+    /// Reserved bits (`0x50`) in NPDU control octet are non-zero.
+    ReservedNpduControlBits { control: u8 }
+    /// Invalid NPDU address length or structure (e.g., `SLEN == 0` or invalid `SNET`).
+    InvalidNpduAddress { reason: u8 }
+    /// Unrecognized standard NPDU network layer message type.
+    InvalidNetworkMessageType { msg_type: u8 }
+    /// Unrecognized APDU PDU type nibble (outside `0..=7`).
+    UnsupportedApduType { pdu_type: u8 }
+    /// Malformed APDU header or missing segmentation/service fields.
+    InvalidApdu { reason: u8 }
+    /// Unrecognized confirmed service choice byte.
+    UnknownConfirmedService { choice: u8 }
+    /// Unrecognized unconfirmed service choice byte.
+    UnknownUnconfirmedService { choice: u8 }
+    /// Invalid ASN.1 BACnet tag byte or structure.
+    InvalidTag { byte: u8 }
+    /// Extended tag number extension byte `0xFF` is reserved by ASHRAE 135.
+    ReservedTagNumber
+    /// Tag number exceeds BACnet maximum (`254`).
+    TagNumberOutOfRange { number: u32 }
+    /// Tag class mismatch (expected application vs context-specific).
+    InvalidTagClass { expected_context: bool }
+    /// Tag number mismatch against expected context or application tag.
+    UnexpectedTag { expected: u32, actual: u32 }
+    /// Content length does not satisfy datatype constraints.
+    InvalidLength { expected: u64, actual: u64 }
+    /// Invalid boolean value byte (expected `0` or `1`).
+    InvalidBooleanValue { raw: u8 }
+    /// Invalid bit-string unused-bits count (must be `0..=7`, or `0` when empty).
+    InvalidBitStringUnused { unused_bits: u8 }
+    /// Reserved CharacterString charset indicator (outside `0x00..=0x05`).
+    ReservedCharset { charset: u8 }
+    /// Invalid UTF-8 or character decoding sequence in a CharacterString.
+    InvalidCharacterEncoding
+    /// Date year outside representable range (`1900..=2154` or `255` unspecified).
+    InvalidDateYear { year: u16 }
+    /// Object identifier type (`> 1023`) or instance (`> 0x3FFFFF`) out of range.
+    ObjectIdOutOfRange { object_type: u32, instance: u32 }
+    /// Segmentation enumeration value outside `0..=3`.
+    InvalidSegmentation { value: u32 }
+    /// Closing tag encountered without matching opening tag.
+    UnmatchedClosingTag { tag_number: u32 }
+    /// Constructed opening tag was not closed before end of buffer.
+    UnclosedConstructedTag { tag_number: u32 }
+    /// Constructed tag nesting depth exceeded `MAX_TAG_DEPTH`.
+    MaxDepthExceeded { max_depth: u32 }
+    /// Service payload violated required parameter ordering or structure.
+    InvalidServicePayload { reason: u8 }
+    /// Numeric value exceeds allowed protocol range (e.g., BVLC length > 65535).
+    ValueOutOfRange
+    /// Destination slice buffer is too small for zero-allocation encoding.
+    BufferTooSmall { needed: u64, available: u64 }
+    /// Trailing unconsumed bytes remained after a single-frame decode.
+    TrailingBytes { remaining: u64 }
+}

@@ -1,0 +1,375 @@
+/// Zero-allocation BVLC / BACnet-IP (ASHRAE 135 Annex J) framing, header, payload views,
+/// BDT/FDT entry decoders, and streaming frame iterator.
+namespace bacnet_wire
+
+/// All 13 ASHRAE 135 Annex J BVLC function codes (`0x00..=0x0C`).
+@derive(Copy, Eq, Show)
+pub enum BvlcFunction {
+    Result
+    WriteBroadcastDistributionTable
+    ReadBroadcastDistributionTable
+    ReadBroadcastDistributionTableAck
+    ForwardedNpdu
+    RegisterForeignDevice
+    ReadForeignDeviceTable
+    ReadForeignDeviceTableAck
+    DeleteForeignDeviceTableEntry
+    DistributeBroadcastToNetwork
+    OriginalUnicastNpdu
+    OriginalBroadcastNpdu
+    SecureBvll
+}
+
+/// Parse a BVLC function byte (`0x00..=0x0C`).
+@inline(always)
+pub fn BvlcFunction.from_u8(b: u8) -> BvlcFunction fails { BacnetError } {
+    match b {
+        0x00u8 => .Result,
+        0x01u8 => .WriteBroadcastDistributionTable,
+        0x02u8 => .ReadBroadcastDistributionTable,
+        0x03u8 => .ReadBroadcastDistributionTableAck,
+        0x04u8 => .ForwardedNpdu,
+        0x05u8 => .RegisterForeignDevice,
+        0x06u8 => .ReadForeignDeviceTable,
+        0x07u8 => .ReadForeignDeviceTableAck,
+        0x08u8 => .DeleteForeignDeviceTableEntry,
+        0x09u8 => .DistributeBroadcastToNetwork,
+        0x0Au8 => .OriginalUnicastNpdu,
+        0x0Bu8 => .OriginalBroadcastNpdu,
+        0x0Cu8 => .SecureBvll,
+        _ => fail .InvalidBvlcFunction { function: b },
+    }
+}
+
+/// Return the wire byte (`0x00..=0x0C`) for a BVLC function.
+@inline(always)
+pub fn BvlcFunction.to_u8(f: BvlcFunction) -> u8 {
+    match f {
+        .Result => 0x00u8,
+        .WriteBroadcastDistributionTable => 0x01u8,
+        .ReadBroadcastDistributionTable => 0x02u8,
+        .ReadBroadcastDistributionTableAck => 0x03u8,
+        .ForwardedNpdu => 0x04u8,
+        .RegisterForeignDevice => 0x05u8,
+        .ReadForeignDeviceTable => 0x06u8,
+        .ReadForeignDeviceTableAck => 0x07u8,
+        .DeleteForeignDeviceTableEntry => 0x08u8,
+        .DistributeBroadcastToNetwork => 0x09u8,
+        .OriginalUnicastNpdu => 0x0Au8,
+        .OriginalBroadcastNpdu => 0x0Bu8,
+        .SecureBvll => 0x0Cu8,
+    }
+}
+
+/// Return true if this BVLC function encapsulates an NPDU.
+@inline(always)
+pub fn BvlcFunction.carries_npdu(f: BvlcFunction) -> bool {
+    match f {
+        .ForwardedNpdu
+        | .DistributeBroadcastToNetwork
+        | .OriginalUnicastNpdu
+        | .OriginalBroadcastNpdu => true,
+        _ => false,
+    }
+}
+
+/// Return the standard BACnet/IP name for a BVLC function.
+pub fn BvlcFunction.name(f: BvlcFunction) -> str {
+    match f {
+        .Result => "bvlc-result",
+        .WriteBroadcastDistributionTable => "write-broadcast-distribution-table",
+        .ReadBroadcastDistributionTable => "read-broadcast-distribution-table",
+        .ReadBroadcastDistributionTableAck => "read-broadcast-distribution-table-ack",
+        .ForwardedNpdu => "forwarded-npdu",
+        .RegisterForeignDevice => "register-foreign-device",
+        .ReadForeignDeviceTable => "read-foreign-device-table",
+        .ReadForeignDeviceTableAck => "read-foreign-device-table-ack",
+        .DeleteForeignDeviceTableEntry => "delete-foreign-device-table-entry",
+        .DistributeBroadcastToNetwork => "distribute-broadcast-to-network",
+        .OriginalUnicastNpdu => "original-unicast-npdu",
+        .OriginalBroadcastNpdu => "original-broadcast-npdu",
+        .SecureBvll => "secure-bvll",
+    }
+}
+
+/// 4-byte BACnet/IP BVLC header (`0x81`, function, 16-bit Big-Endian total frame length).
+@derive(Copy, Eq, Show)
+pub struct BvlcHeader {
+    pub bvlc_type: u8
+    pub function: BvlcFunction
+    pub length: u16
+}
+
+/// Construct a new BVLC header (`bvlc_type = 0x81`).
+@inline(always)
+pub fn BvlcHeader.new(function: BvlcFunction, length: u16) -> BvlcHeader {
+    BvlcHeader {
+        bvlc_type: BVLC_TYPE_BACNET_IP,
+        function: function,
+        length: length,
+    }
+}
+
+/// Parse a 4-byte BVLC header from the front of `data` (`0` alloc).
+@inline(always)
+pub fn BvlcHeader.parse(data: [u8]) -> BvlcHeader fails { BacnetError } {
+    if data.len() < BVLC_HEADER_LEN {
+        fail .Truncated { needed: BVLC_HEADER_LEN, available: data.len() }
+    }
+    let bvlc_type: u8 = data[0u64]
+    if bvlc_type != BVLC_TYPE_BACNET_IP {
+        fail .InvalidBvlcType { bvlc_type: bvlc_type }
+    }
+    let function: BvlcFunction = BvlcFunction.from_u8(data[1u64])?
+    let length: u16 = std.bytes.load_u16_be(data, 2u64)
+    if length < 4u16 {
+        fail .InvalidBvlcLength { length: length }
+    }
+    BvlcHeader {
+        bvlc_type: bvlc_type,
+        function: function,
+        length: length,
+    }
+}
+
+/// 6-byte BACnet/IP originating address (4-byte IPv4 + 2-byte Big-Endian UDP port).
+@derive(Copy, Eq, Show)
+pub struct BvlcOriginAddr {
+    pub ip: [u8; 4]
+    pub port: u16
+}
+
+/// Parse a 6-byte BACnet/IP originating address from `data` at offset `at`.
+@inline(always)
+pub fn BvlcOriginAddr.parse(data: [u8], at: u64) -> BvlcOriginAddr fails { BacnetError } {
+    if data.len() < at + 6u64 {
+        fail .Truncated { needed: at + 6u64, available: data.len() }
+    }
+    BvlcOriginAddr {
+        ip: [data[at], data[at + 1u64], data[at + 2u64], data[at + 3u64]],
+        port: std.bytes.load_u16_be(data, at + 4u64),
+    }
+}
+
+/// 10-byte Broadcast Distribution Table (BDT) entry (`ip[4]`, `port[2]`, `mask[4]`).
+@derive(Copy, Eq, Show)
+pub struct BdtEntry {
+    pub ip: [u8; 4]
+    pub port: u16
+    pub mask: [u8; 4]
+}
+
+/// Parse a 10-byte BDT entry from `entries_raw` at entry index `idx`.
+pub fn BdtEntry.parse_at(entries_raw: [u8], idx: u64) -> BdtEntry fails { BacnetError } {
+    let off: u64 = idx * 10u64
+    if entries_raw.len() < off + 10u64 {
+        fail .Truncated { needed: off + 10u64, available: entries_raw.len() }
+    }
+    BdtEntry {
+        ip: [entries_raw[off], entries_raw[off + 1u64], entries_raw[off + 2u64], entries_raw[off + 3u64]],
+        port: std.bytes.load_u16_be(entries_raw, off + 4u64),
+        mask: [entries_raw[off + 6u64], entries_raw[off + 7u64], entries_raw[off + 8u64], entries_raw[off + 9u64]],
+    }
+}
+
+/// 10-byte Foreign Device Table (FDT) entry (`ip[4]`, `port[2]`, `ttl[2]`, `remaining[2]`).
+@derive(Copy, Eq, Show)
+pub struct FdtEntry {
+    pub ip: [u8; 4]
+    pub port: u16
+    pub ttl: u16
+    pub remaining: u16
+}
+
+/// Parse a 10-byte FDT entry from `entries_raw` at entry index `idx`.
+pub fn FdtEntry.parse_at(entries_raw: [u8], idx: u64) -> FdtEntry fails { BacnetError } {
+    let off: u64 = idx * 10u64
+    if entries_raw.len() < off + 10u64 {
+        fail .Truncated { needed: off + 10u64, available: entries_raw.len() }
+    }
+    FdtEntry {
+        ip: [entries_raw[off], entries_raw[off + 1u64], entries_raw[off + 2u64], entries_raw[off + 3u64]],
+        port: std.bytes.load_u16_be(entries_raw, off + 4u64),
+        ttl: std.bytes.load_u16_be(entries_raw, off + 6u64),
+        remaining: std.bytes.load_u16_be(entries_raw, off + 8u64),
+    }
+}
+
+/// Zero-allocation discriminated BVLC payload view covering all 13 BVLC functions.
+@derive(Copy, Eq)
+pub enum BvlcPayloadView {
+    Result { code: u16 }
+    WriteBdt { entries_raw: [u8] }
+    ReadBdt
+    ReadBdtAck { entries_raw: [u8] }
+    ForwardedNpdu { origin: BvlcOriginAddr, npdu: [u8] }
+    RegisterForeignDevice { ttl_seconds: u16 }
+    ReadFdt
+    ReadFdtAck { entries_raw: [u8] }
+    DeleteFdtEntry { addr: BvlcOriginAddr }
+    DistributeBroadcastToNetwork { npdu: [u8] }
+    OriginalUnicastNpdu { npdu: [u8] }
+    OriginalBroadcastNpdu { npdu: [u8] }
+    SecureBvll { payload: [u8] }
+}
+
+/// Zero-allocation borrowed view of a complete BVLC / BACnet-IP frame.
+@derive(Copy, Eq)
+pub struct BvlcFrameView {
+    pub header: BvlcHeader
+    pub payload: BvlcPayloadView
+    pub raw: [u8]
+}
+
+/// Parse one BVLC frame from the prefix of `data`, returning `(frame, bytes_consumed)` (`0` alloc).
+pub fn BvlcFrameView.parse_prefix(data: [u8]) -> (BvlcFrameView, u64) fails { BacnetError } {
+    let header: BvlcHeader = BvlcHeader.parse(data)?
+    let flen: u64 = header.length.to_u64()
+    if data.len() < flen {
+        fail .Truncated { needed: flen, available: data.len() }
+    }
+    let frame_raw: [u8] = data[0u64..flen]
+    let body: [u8] = frame_raw[BVLC_HEADER_LEN..flen]
+    let blen: u64 = body.len()
+
+    let payload: BvlcPayloadView = match header.function {
+        .Result => {
+            if blen != 2u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .Result { code: std.bytes.load_u16_be(body, 0u64) }
+        },
+        .WriteBroadcastDistributionTable => {
+            if blen % 10u64 != 0u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .WriteBdt { entries_raw: body }
+        },
+        .ReadBroadcastDistributionTable => {
+            if blen != 0u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .ReadBdt
+        },
+        .ReadBroadcastDistributionTableAck => {
+            if blen % 10u64 != 0u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .ReadBdtAck { entries_raw: body }
+        },
+        .ForwardedNpdu => {
+            if blen < 8u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            let origin: BvlcOriginAddr = BvlcOriginAddr.parse(body, 0u64)?
+            .ForwardedNpdu { origin: origin, npdu: body[6u64..blen] }
+        },
+        .RegisterForeignDevice => {
+            if blen != 2u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .RegisterForeignDevice { ttl_seconds: std.bytes.load_u16_be(body, 0u64) }
+        },
+        .ReadForeignDeviceTable => {
+            if blen != 0u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .ReadFdt
+        },
+        .ReadForeignDeviceTableAck => {
+            if blen % 10u64 != 0u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .ReadFdtAck { entries_raw: body }
+        },
+        .DeleteForeignDeviceTableEntry => {
+            if blen != 6u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            let addr: BvlcOriginAddr = BvlcOriginAddr.parse(body, 0u64)?
+            .DeleteFdtEntry { addr: addr }
+        },
+        .DistributeBroadcastToNetwork => {
+            if blen < 2u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .DistributeBroadcastToNetwork { npdu: body }
+        },
+        .OriginalUnicastNpdu => {
+            if blen < 2u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .OriginalUnicastNpdu { npdu: body }
+        },
+        .OriginalBroadcastNpdu => {
+            if blen < 2u64 {
+                fail .InvalidBvlcLength { length: header.length }
+            }
+            .OriginalBroadcastNpdu { npdu: body }
+        },
+        .SecureBvll => {
+            .SecureBvll { payload: body }
+        },
+    }
+
+    (
+        BvlcFrameView {
+            header: header,
+            payload: payload,
+            raw: frame_raw,
+        },
+        flen,
+    )
+}
+
+/// Parse an exact single BVLC frame from `data`, rejecting trailing bytes (`0` alloc).
+pub fn BvlcFrameView.parse(data: [u8]) -> BvlcFrameView fails { BacnetError } {
+    let (frame, consumed): (BvlcFrameView, u64) = BvlcFrameView.parse_prefix(data)?
+    if consumed != data.len() {
+        fail .TrailingBytes { remaining: data.len() - consumed }
+    }
+    frame
+}
+
+/// Return the encapsulated NPDU slice if this BVLC frame carries one (`0` alloc).
+@inline(always)
+pub fn BvlcFrameView.npdu_bytes(frame: BvlcFrameView) -> Option<[u8]> {
+    match frame.payload {
+        .OriginalUnicastNpdu { npdu } => .Some(npdu),
+        .OriginalBroadcastNpdu { npdu } => .Some(npdu),
+        .ForwardedNpdu { npdu, .. } => .Some(npdu),
+        .DistributeBroadcastToNetwork { npdu } => .Some(npdu),
+        _ => .None,
+    }
+}
+
+/// Zero-allocation iterator over a stream of concatenated BVLC/BACnet-IP frames.
+@derive(Copy, Eq)
+pub struct BvlcStreamIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+/// Create a new BVLC stream iterator positioned at byte `0`.
+@inline(always)
+pub fn BvlcStreamIter.new(data: [u8]) -> BvlcStreamIter {
+    BvlcStreamIter { data: data, pos: 0u64 }
+}
+
+/// Return the remaining unparsed bytes in the stream.
+@inline(always)
+pub fn BvlcStreamIter.remaining(it: BvlcStreamIter) -> [u8] {
+    it.data[it.pos..it.data.len()]
+}
+
+/// Yield the next `BvlcFrameView` from the stream, or `.None` at exact EOF (`0` alloc).
+pub fn BvlcStreamIter.next(mut it: BvlcStreamIter) -> Option<BvlcFrameView> fails { BacnetError } {
+    let total: u64 = it.data.len()
+    if it.pos >= total {
+        return .None
+    }
+    let slice: [u8] = it.data[it.pos..total]
+    let (frame, consumed): (BvlcFrameView, u64) = BvlcFrameView.parse_prefix(slice)?
+    it.pos += consumed
+    .Some(frame)
+}

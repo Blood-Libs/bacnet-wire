@@ -1,0 +1,628 @@
+/// Zero-allocation ASHRAE 135 BACnet Application Layer Service decoders:
+/// - `WhoIsView` (`Who-Is` unconfirmed service)
+/// - `IAmView` (`I-Am` unconfirmed service)
+/// - `ReadPropertyReqView` / `ReadPropertyAckView` (`ReadProperty` confirmed service)
+/// - `WritePropertyReqView` (`WriteProperty` confirmed service)
+/// - `ReadPropertyMultipleReqIter` / `ReadPropertyMultipleAckIter` (`ReadPropertyMultiple` confirmed service)
+/// - `CovNotificationView` / `CovPropertyIter` (`Confirmed/UnconfirmedCOVNotification`)
+/// - `SubscribeCovReqView` (`SubscribeCOV` confirmed service)
+/// - `TimeSyncView` (`TimeSynchronization` / `UTCTimeSynchronization` unconfirmed services)
+namespace bacnet_wire
+
+// ---------------------------------------------------------------------------
+// Who-Is (Unconfirmed Service Choice 8)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation decoded view of a `Who-Is` request payload.
+@derive(Copy, Eq, Show)
+pub struct WhoIsView {
+    pub low_limit: Option<u32>
+    pub high_limit: Option<u32>
+}
+
+/// Parse a `Who-Is` service payload (`0` alloc).
+/// Empty payload matches all devices; otherwise both context tag `[0]` low limit and `[1]` high limit must appear.
+pub fn WhoIsView.parse(data: [u8]) -> WhoIsView fails { BacnetError } {
+    let total: u64 = data.len()
+    if total == 0u64 {
+        return WhoIsView { low_limit: .None, high_limit: .None }
+    }
+    let (low, c1): (u32, u64) = decode_context_unsigned(data, 0u32)?
+    if c1 >= total {
+        fail .InvalidServicePayload { reason: 1u8 }
+    }
+    let (high, _): (u32, u64) = decode_context_unsigned(data[c1..total], 1u32)?
+    WhoIsView { low_limit: .Some(low), high_limit: .Some(high) }
+}
+
+/// Return true if `device_instance` matches this `Who-Is` filter range.
+@inline(always)
+pub fn WhoIsView.matches(w: WhoIsView, device_instance: u32) -> bool {
+    match (w.low_limit, w.high_limit) {
+        (.None, .None) => true,
+        (.Some(lo), .Some(hi)) => device_instance >= lo && device_instance <= hi,
+        (.Some(lo), .None) => device_instance >= lo,
+        (.None, .Some(hi)) => device_instance <= hi,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I-Am (Unconfirmed Service Choice 0)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation decoded view of an `I-Am` announcement payload.
+@derive(Copy, Eq, Show)
+pub struct IAmView {
+    pub device_id: ObjectIdentifier
+    pub max_apdu_length: u32
+    pub segmentation: Segmentation
+    pub vendor_id: u16
+}
+
+/// Parse an `I-Am` service payload (`0` alloc).
+pub fn IAmView.parse(data: [u8]) -> IAmView fails { BacnetError } {
+    let total: u64 = data.len()
+    let pos: u64 = 0u64
+    let (device_id, c1): (ObjectIdentifier, u64) = decode_object_identifier(data[pos..total])?
+    pos += c1
+    let (max_apdu, c2): (u32, u64) = decode_unsigned(data[pos..total])?
+    pos += c2
+    let (seg_raw, c3): (u32, u64) = decode_enumerated(data[pos..total])?
+    pos += c3
+    let segmentation: Segmentation = Segmentation.from_u32(seg_raw)?
+    let (vendor_raw, _): (u32, u64) = decode_unsigned(data[pos..total])?
+    if vendor_raw > 65535u32 {
+        fail .ValueOutOfRange
+    }
+    IAmView {
+        device_id: device_id,
+        max_apdu_length: max_apdu,
+        segmentation: segmentation,
+        vendor_id: vendor_raw.to_u16(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ReadProperty Request & ComplexAck (Confirmed Service Choice 12)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation decoded view of a `ReadProperty-Request` payload.
+@derive(Copy, Eq, Show)
+pub struct ReadPropertyReqView {
+    pub object_id: ObjectIdentifier
+    pub property_id: u32
+    pub array_index: Option<u32>
+}
+
+/// Parse a `ReadProperty-Request` service payload (`0` alloc).
+pub fn ReadPropertyReqView.parse(data: [u8]) -> ReadPropertyReqView fails { BacnetError } {
+    let total: u64 = data.len()
+    let pos: u64 = 0u64
+    let (object_id, c1): (ObjectIdentifier, u64) = decode_context_object_id(data[pos..total], 0u32)?
+    pos += c1
+    let (property_id, c2): (u32, u64) = decode_context_enumerated(data[pos..total], 1u32)?
+    pos += c2
+    let array_index: Option<u32> = if pos < total {
+        let (idx, _): (u32, u64) = decode_context_unsigned(data[pos..total], 2u32)?
+        .Some(idx)
+    } else {
+        .None
+    }
+    ReadPropertyReqView {
+        object_id: object_id,
+        property_id: property_id,
+        array_index: array_index,
+    }
+}
+
+/// Zero-allocation decoded view of a `ReadProperty-ACK` payload.
+@derive(Copy, Eq)
+pub struct ReadPropertyAckView {
+    pub object_id: ObjectIdentifier
+    pub property_id: u32
+    pub array_index: Option<u32>
+    /// Raw bytes inside constructed context tag `[3] ... [/3]`.
+    pub values_raw: [u8]
+}
+
+/// Parse a `ReadProperty-ACK` service payload (`0` alloc).
+pub fn ReadPropertyAckView.parse(data: [u8]) -> ReadPropertyAckView fails { BacnetError } {
+    let total: u64 = data.len()
+    let pos: u64 = 0u64
+    let (object_id, c1): (ObjectIdentifier, u64) = decode_context_object_id(data[pos..total], 0u32)?
+    pos += c1
+    let (property_id, c2): (u32, u64) = decode_context_enumerated(data[pos..total], 1u32)?
+    pos += c2
+
+    let (next_tag, _): (BacnetTag, u64) = BacnetTag.decode(data[pos..total])?
+    let array_index: Option<u32> = if next_tag.class == .Context && next_tag.number == 2u32 && next_tag.is_primitive() {
+        let (idx, c3): (u32, u64) = decode_context_unsigned(data[pos..total], 2u32)?
+        pos += c3
+        if idx == BACNET_ARRAY_ALL { .None } else { .Some(idx) }
+    } else {
+        .None
+    }
+
+    let open_len: u64 = decode_opening_tag(data[pos..total], 3u32)?
+    pos += open_len
+    let (values_raw, _): ([u8], u64) = scan_constructed_body(data[pos..total], 3u32)?
+    ReadPropertyAckView {
+        object_id: object_id,
+        property_id: property_id,
+        array_index: array_index,
+        values_raw: values_raw,
+    }
+}
+
+/// Return a zero-allocation `BacnetValueIter` over the Application-tagged property value(s).
+@inline(always)
+pub fn ReadPropertyAckView.values(ack: ReadPropertyAckView) -> BacnetValueIter {
+    BacnetValueIter.new(ack.values_raw)
+}
+
+// ---------------------------------------------------------------------------
+// WriteProperty Request (Confirmed Service Choice 15)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation decoded view of a `WriteProperty-Request` payload.
+@derive(Copy, Eq)
+pub struct WritePropertyReqView {
+    pub object_id: ObjectIdentifier
+    pub property_id: u32
+    pub array_index: Option<u32>
+    /// Raw encoded property value bytes inside `[3] ... [/3]`.
+    pub values_raw: [u8]
+    /// Optional command priority (`1..=16`).
+    pub priority: Option<u8>
+}
+
+/// Parse a `WriteProperty-Request` service payload (`0` alloc).
+pub fn WritePropertyReqView.parse(data: [u8]) -> WritePropertyReqView fails { BacnetError } {
+    let total: u64 = data.len()
+    let pos: u64 = 0u64
+    let (object_id, c1): (ObjectIdentifier, u64) = decode_context_object_id(data[pos..total], 0u32)?
+    pos += c1
+    let (property_id, c2): (u32, u64) = decode_context_enumerated(data[pos..total], 1u32)?
+    pos += c2
+
+    let (next_tag, _): (BacnetTag, u64) = BacnetTag.decode(data[pos..total])?
+    let array_index: Option<u32> = if next_tag.class == .Context && next_tag.number == 2u32 && next_tag.is_primitive() {
+        let (idx, c3): (u32, u64) = decode_context_unsigned(data[pos..total], 2u32)?
+        pos += c3
+        .Some(idx)
+    } else {
+        .None
+    }
+
+    let open_len: u64 = decode_opening_tag(data[pos..total], 3u32)?
+    pos += open_len
+    let (values_raw, body_and_close): ([u8], u64) = scan_constructed_body(data[pos..total], 3u32)?
+    pos += body_and_close
+
+    let priority: Option<u8> = if pos < total {
+        let (p_tag, _): (BacnetTag, u64) = BacnetTag.decode(data[pos..total])?
+        if p_tag.class == .Context && p_tag.number == 4u32 && p_tag.is_primitive() {
+            let (prio, _): (u32, u64) = decode_context_unsigned(data[pos..total], 4u32)?
+            if prio > 255u32 {
+                fail .ValueOutOfRange
+            }
+            .Some(prio.to_u8())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    WritePropertyReqView {
+        object_id: object_id,
+        property_id: property_id,
+        array_index: array_index,
+        values_raw: values_raw,
+        priority: priority,
+    }
+}
+
+/// Return a zero-allocation `BacnetValueIter` over the property value(s) in `values_raw`.
+@inline(always)
+pub fn WritePropertyReqView.values(req: WritePropertyReqView) -> BacnetValueIter {
+    BacnetValueIter.new(req.values_raw)
+}
+
+// ---------------------------------------------------------------------------
+// ReadPropertyMultiple Request & ComplexAck (Confirmed Service Choice 14)
+// ---------------------------------------------------------------------------
+
+/// Single property reference inside a `ReadAccessSpecification` (`[0] property-id`, optional `[1] index`).
+@derive(Copy, Eq, Show)
+pub struct PropertyRefView {
+    pub property_id: u32
+    pub array_index: Option<u32>
+}
+
+/// Zero-allocation iterator over `PropertyRefView` entries inside a `ReadAccessSpecification`.
+@derive(Copy, Eq)
+pub struct PropertyRefIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+/// Create a `PropertyRefIter` from the inner bytes of `[1] ... [/1]`.
+@inline(always)
+pub fn PropertyRefIter.new(data: [u8]) -> PropertyRefIter {
+    PropertyRefIter { data: data, pos: 0u64 }
+}
+
+/// Yield the next `PropertyRefView`, or `.None` at end (`0` alloc).
+pub fn PropertyRefIter.next(mut it: PropertyRefIter) -> Option<PropertyRefView> fails { BacnetError } {
+    let total: u64 = it.data.len()
+    if it.pos >= total {
+        return .None
+    }
+    let (prop_id, c1): (u32, u64) = decode_context_enumerated(it.data[it.pos..total], 0u32)?
+    it.pos += c1
+    let array_index: Option<u32> = if it.pos < total {
+        let (peek, _): (BacnetTag, u64) = BacnetTag.decode(it.data[it.pos..total])?
+        if peek.class == .Context && peek.number == 1u32 && peek.is_primitive() {
+            let (idx, c2): (u32, u64) = decode_context_unsigned(it.data[it.pos..total], 1u32)?
+            it.pos += c2
+            .Some(idx)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    .Some(PropertyRefView { property_id: prop_id, array_index: array_index })
+}
+
+/// Zero-allocation view of one `ReadAccessSpecification` (`[0] object-id`, `[1] list-of-property-references`).
+@derive(Copy, Eq)
+pub struct ReadAccessSpecView {
+    pub object_id: ObjectIdentifier
+    pub refs_raw: [u8]
+}
+
+/// Return a `PropertyRefIter` over this specification's property references (`0` alloc).
+@inline(always)
+pub fn ReadAccessSpecView.refs(spec: ReadAccessSpecView) -> PropertyRefIter {
+    PropertyRefIter.new(spec.refs_raw)
+}
+
+/// Zero-allocation iterator over `ReadAccessSpecView` entries of a `ReadPropertyMultiple-Request`.
+@derive(Copy, Eq)
+pub struct ReadPropertyMultipleReqIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+/// Create a `ReadPropertyMultipleReqIter` over a `ReadPropertyMultiple-Request` payload.
+@inline(always)
+pub fn ReadPropertyMultipleReqIter.new(data: [u8]) -> ReadPropertyMultipleReqIter {
+    ReadPropertyMultipleReqIter { data: data, pos: 0u64 }
+}
+
+/// Yield the next `ReadAccessSpecView`, or `.None` at EOF (`0` alloc).
+pub fn ReadPropertyMultipleReqIter.next(
+    mut it: ReadPropertyMultipleReqIter,
+) -> Option<ReadAccessSpecView> fails { BacnetError } {
+    let total: u64 = it.data.len()
+    if it.pos >= total {
+        return .None
+    }
+    let (object_id, c1): (ObjectIdentifier, u64) = decode_context_object_id(it.data[it.pos..total], 0u32)?
+    it.pos += c1
+    let open_len: u64 = decode_opening_tag(it.data[it.pos..total], 1u32)?
+    it.pos += open_len
+    let (refs_raw, body_and_close): ([u8], u64) = scan_constructed_body(it.data[it.pos..total], 1u32)?
+    it.pos += body_and_close
+    .Some(ReadAccessSpecView { object_id: object_id, refs_raw: refs_raw })
+}
+
+/// Result value or error for one property inside a `ReadPropertyMultiple-ACK`.
+@derive(Copy, Eq)
+pub enum PropertyResultBodyView {
+    /// Context `[4] ... [/4]`: raw encoded property values (iterate with `BacnetValueIter.new(raw)`).
+    Values { raw: [u8] }
+    /// Context `[5] ... [/5]`: per-property BACnet Error `(error_class, error_code)`.
+    Error { error_class: u32, error_code: u32 }
+}
+
+/// Zero-allocation view of one property result inside a `ReadAccessResult`.
+@derive(Copy, Eq)
+pub struct PropertyResultView {
+    pub property_id: u32
+    pub array_index: Option<u32>
+    pub body: PropertyResultBodyView
+}
+
+/// Zero-allocation iterator over `PropertyResultView` entries inside a `ReadAccessResult`.
+@derive(Copy, Eq)
+pub struct PropertyResultIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+/// Create a `PropertyResultIter` over the inner bytes of `[1] ... [/1]`.
+@inline(always)
+pub fn PropertyResultIter.new(data: [u8]) -> PropertyResultIter {
+    PropertyResultIter { data: data, pos: 0u64 }
+}
+
+/// Yield the next `PropertyResultView`, or `.None` at end (`0` alloc).
+pub fn PropertyResultIter.next(
+    mut it: PropertyResultIter,
+) -> Option<PropertyResultView> fails { BacnetError } {
+    let total: u64 = it.data.len()
+    if it.pos >= total {
+        return .None
+    }
+    let (prop_id, c1): (u32, u64) = decode_context_enumerated(it.data[it.pos..total], 2u32)?
+    it.pos += c1
+
+    let (peek, _): (BacnetTag, u64) = BacnetTag.decode(it.data[it.pos..total])?
+    let array_index: Option<u32> = if peek.class == .Context && peek.number == 3u32 && peek.is_primitive() {
+        let (idx, c2): (u32, u64) = decode_context_unsigned(it.data[it.pos..total], 3u32)?
+        it.pos += c2
+        .Some(idx)
+    } else {
+        .None
+    }
+
+    let (open_tag, open_len): (BacnetTag, u64) = BacnetTag.decode(it.data[it.pos..total])?
+    if open_tag.class != .Context || !open_tag.is_opening() {
+        fail .InvalidTagClass { expected_context: true }
+    }
+    it.pos += open_len
+
+    let body: PropertyResultBodyView = if open_tag.number == 4u32 {
+        let (vals_raw, consumed): ([u8], u64) = scan_constructed_body(it.data[it.pos..total], 4u32)?
+        it.pos += consumed
+        .Values { raw: vals_raw }
+    } else if open_tag.number == 5u32 {
+        let (err_raw, consumed): ([u8], u64) = scan_constructed_body(it.data[it.pos..total], 5u32)?
+        it.pos += consumed
+        let (err_class, ec1): (u32, u64) = decode_enumerated(err_raw)?
+        let (err_code, _): (u32, u64) = decode_enumerated(err_raw[ec1..err_raw.len()])?
+        .Error { error_class: err_class, error_code: err_code }
+    } else {
+        fail .UnexpectedTag { expected: 4u32, actual: open_tag.number }
+    }
+
+    .Some(PropertyResultView {
+        property_id: prop_id,
+        array_index: array_index,
+        body: body,
+    })
+}
+
+/// Zero-allocation view of one `ReadAccessResult` inside a `ReadPropertyMultiple-ACK`.
+@derive(Copy, Eq)
+pub struct ReadAccessResultView {
+    pub object_id: ObjectIdentifier
+    pub results_raw: [u8]
+}
+
+/// Return a `PropertyResultIter` over this object's property results (`0` alloc).
+@inline(always)
+pub fn ReadAccessResultView.results(r: ReadAccessResultView) -> PropertyResultIter {
+    PropertyResultIter.new(r.results_raw)
+}
+
+/// Zero-allocation iterator over `ReadAccessResultView` entries of a `ReadPropertyMultiple-ACK`.
+@derive(Copy, Eq)
+pub struct ReadPropertyMultipleAckIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+/// Create a `ReadPropertyMultipleAckIter` over a `ReadPropertyMultiple-ACK` payload.
+@inline(always)
+pub fn ReadPropertyMultipleAckIter.new(data: [u8]) -> ReadPropertyMultipleAckIter {
+    ReadPropertyMultipleAckIter { data: data, pos: 0u64 }
+}
+
+/// Yield the next `ReadAccessResultView`, or `.None` at EOF (`0` alloc).
+pub fn ReadPropertyMultipleAckIter.next(
+    mut it: ReadPropertyMultipleAckIter,
+) -> Option<ReadAccessResultView> fails { BacnetError } {
+    let total: u64 = it.data.len()
+    if it.pos >= total {
+        return .None
+    }
+    let (object_id, c1): (ObjectIdentifier, u64) = decode_context_object_id(it.data[it.pos..total], 0u32)?
+    it.pos += c1
+    let open_len: u64 = decode_opening_tag(it.data[it.pos..total], 1u32)?
+    it.pos += open_len
+    let (results_raw, body_and_close): ([u8], u64) = scan_constructed_body(it.data[it.pos..total], 1u32)?
+    it.pos += body_and_close
+    .Some(ReadAccessResultView { object_id: object_id, results_raw: results_raw })
+}
+
+// ---------------------------------------------------------------------------
+// COVNotification (Confirmed Choice 1 & Unconfirmed Choice 2)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of one `BACnetPropertyValue` inside a `COVNotification`.
+@derive(Copy, Eq)
+pub struct CovPropertyView {
+    pub property_id: u32
+    pub array_index: Option<u32>
+    pub values_raw: [u8]
+    pub priority: Option<u8>
+}
+
+/// Return a `BacnetValueIter` over this COV property's value(s) (`0` alloc).
+@inline(always)
+pub fn CovPropertyView.values(p: CovPropertyView) -> BacnetValueIter {
+    BacnetValueIter.new(p.values_raw)
+}
+
+/// Zero-allocation iterator over `CovPropertyView` entries inside `[4] ... [/4]`.
+@derive(Copy, Eq)
+pub struct CovPropertyIter {
+    pub data: [u8]
+    pub pos: u64
+}
+
+/// Create a `CovPropertyIter` over the raw `list-of-values` slice.
+@inline(always)
+pub fn CovPropertyIter.new(data: [u8]) -> CovPropertyIter {
+    CovPropertyIter { data: data, pos: 0u64 }
+}
+
+/// Yield the next `CovPropertyView`, or `.None` at end (`0` alloc).
+pub fn CovPropertyIter.next(mut it: CovPropertyIter) -> Option<CovPropertyView> fails { BacnetError } {
+    let total: u64 = it.data.len()
+    if it.pos >= total {
+        return .None
+    }
+    let (prop_id, c1): (u32, u64) = decode_context_enumerated(it.data[it.pos..total], 0u32)?
+    it.pos += c1
+
+    let (peek, _): (BacnetTag, u64) = BacnetTag.decode(it.data[it.pos..total])?
+    let array_index: Option<u32> = if peek.class == .Context && peek.number == 1u32 && peek.is_primitive() {
+        let (idx, c2): (u32, u64) = decode_context_unsigned(it.data[it.pos..total], 1u32)?
+        it.pos += c2
+        .Some(idx)
+    } else {
+        .None
+    }
+
+    let open_len: u64 = decode_opening_tag(it.data[it.pos..total], 2u32)?
+    it.pos += open_len
+    let (values_raw, body_and_close): ([u8], u64) = scan_constructed_body(it.data[it.pos..total], 2u32)?
+    it.pos += body_and_close
+
+    let priority: Option<u8> = if it.pos < total {
+        let (p_tag, _): (BacnetTag, u64) = BacnetTag.decode(it.data[it.pos..total])?
+        if p_tag.class == .Context && p_tag.number == 3u32 && p_tag.is_primitive() {
+            let (prio, c3): (u32, u64) = decode_context_unsigned(it.data[it.pos..total], 3u32)?
+            it.pos += c3
+            if prio > 255u32 {
+                fail .ValueOutOfRange
+            }
+            .Some(prio.to_u8())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    .Some(CovPropertyView {
+        property_id: prop_id,
+        array_index: array_index,
+        values_raw: values_raw,
+        priority: priority,
+    })
+}
+
+/// Zero-allocation decoded view of a `ConfirmedCOVNotification` or `UnconfirmedCOVNotification`.
+@derive(Copy, Eq)
+pub struct CovNotificationView {
+    pub subscriber_process_id: u32
+    pub initiating_device_id: ObjectIdentifier
+    pub monitored_object_id: ObjectIdentifier
+    pub time_remaining: u32
+    pub properties_raw: [u8]
+}
+
+/// Parse a `COVNotification` payload (`0` alloc).
+pub fn CovNotificationView.parse(data: [u8]) -> CovNotificationView fails { BacnetError } {
+    let total: u64 = data.len()
+    let pos: u64 = 0u64
+    let (sub_pid, c1): (u32, u64) = decode_context_unsigned(data[pos..total], 0u32)?
+    pos += c1
+    let (init_dev, c2): (ObjectIdentifier, u64) = decode_context_object_id(data[pos..total], 1u32)?
+    pos += c2
+    let (mon_obj, c3): (ObjectIdentifier, u64) = decode_context_object_id(data[pos..total], 2u32)?
+    pos += c3
+    let (time_rem, c4): (u32, u64) = decode_context_unsigned(data[pos..total], 3u32)?
+    pos += c4
+    let open_len: u64 = decode_opening_tag(data[pos..total], 4u32)?
+    pos += open_len
+    let (props_raw, _): ([u8], u64) = scan_constructed_body(data[pos..total], 4u32)?
+    CovNotificationView {
+        subscriber_process_id: sub_pid,
+        initiating_device_id: init_dev,
+        monitored_object_id: mon_obj,
+        time_remaining: time_rem,
+        properties_raw: props_raw,
+    }
+}
+
+/// Return a `CovPropertyIter` over the notification's property value list (`0` alloc).
+@inline(always)
+pub fn CovNotificationView.properties(cov: CovNotificationView) -> CovPropertyIter {
+    CovPropertyIter.new(cov.properties_raw)
+}
+
+// ---------------------------------------------------------------------------
+// SubscribeCOV (Confirmed Service Choice 5) & TimeSynchronization (6 / 9)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation decoded view of a `SubscribeCOV-Request` payload.
+@derive(Copy, Eq, Show)
+pub struct SubscribeCovReqView {
+    pub subscriber_process_id: u32
+    pub monitored_object_id: ObjectIdentifier
+    pub issue_confirmed_notifications: Option<bool>
+    pub lifetime: Option<u32>
+}
+
+/// Parse a `SubscribeCOV-Request` payload (`0` alloc).
+pub fn SubscribeCovReqView.parse(data: [u8]) -> SubscribeCovReqView fails { BacnetError } {
+    let total: u64 = data.len()
+    let pos: u64 = 0u64
+    let (sub_pid, c1): (u32, u64) = decode_context_unsigned(data[pos..total], 0u32)?
+    pos += c1
+    let (mon_obj, c2): (ObjectIdentifier, u64) = decode_context_object_id(data[pos..total], 1u32)?
+    pos += c2
+
+    let issue_confirmed: Option<bool> = if pos < total {
+        let (peek, _): (BacnetTag, u64) = BacnetTag.decode(data[pos..total])?
+        if peek.class == .Context && peek.number == 2u32 && peek.is_primitive() {
+            let (b, c3): (bool, u64) = decode_context_boolean(data[pos..total], 2u32)?
+            pos += c3
+            .Some(b)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let lifetime: Option<u32> = if pos < total {
+        let (peek, _): (BacnetTag, u64) = BacnetTag.decode(data[pos..total])?
+        if peek.class == .Context && peek.number == 3u32 && peek.is_primitive() {
+            let (lt, _): (u32, u64) = decode_context_unsigned(data[pos..total], 3u32)?
+            .Some(lt)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    SubscribeCovReqView {
+        subscriber_process_id: sub_pid,
+        monitored_object_id: mon_obj,
+        issue_confirmed_notifications: issue_confirmed,
+        lifetime: lifetime,
+    }
+}
+
+/// Zero-allocation decoded view of a `TimeSynchronization` or `UTCTimeSynchronization` payload.
+@derive(Copy, Eq, Show)
+pub struct TimeSyncView {
+    pub date: BacnetDate
+    pub time: BacnetTime
+}
+
+/// Parse a `TimeSynchronization` / `UTCTimeSynchronization` payload (`0` alloc).
+pub fn TimeSyncView.parse(data: [u8]) -> TimeSyncView fails { BacnetError } {
+    let (dt, c1): (BacnetDate, u64) = decode_date(data)?
+    let (tm, _): (BacnetTime, u64) = decode_time(data[c1..data.len()])?
+    TimeSyncView { date: dt, time: tm }
+}

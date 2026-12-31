@@ -1,0 +1,589 @@
+/// ASHRAE 135 BACnet protocol constants, enumerations, and zero-allocation mnemonic lookups.
+namespace bacnet_wire
+
+// ---------------------------------------------------------------------------
+// Protocol & BVLC / BACnet-IP Constants (ASHRAE 135 Annex J)
+// ---------------------------------------------------------------------------
+
+/// Default BACnet/IP UDP port (`0xBAC0` = 47808).
+pub const BACNET_IP_PORT: u16 = 47808u16
+
+/// BVLC type byte for BACnet/IP (Annex J).
+pub const BVLC_TYPE_BACNET_IP: u8 = 0x81u8
+
+/// Fixed BVLC header length in octets (`Type`, `Function`, `Length[2]`).
+pub const BVLC_HEADER_LEN: u64 = 4u64
+
+/// Fixed BVLC header + 6-byte originating BACnet/IP address length for `Forwarded-NPDU`.
+pub const BVLC_FORWARDED_HEADER_LEN: u64 = 10u64
+
+/// Maximum standard BACnet/IP APDU length (octets).
+pub const BACNET_MAX_APDU: u64 = 1476u64
+
+/// Maximum standard BACnet/IP MPDU length (octets).
+pub const BACNET_MAX_MPDU: u64 = 1497u64
+
+/// BVLC Function Codes (`0x00..=0x0C`).
+pub const BVLC_FUNC_RESULT: u8 = 0x00u8
+pub const BVLC_FUNC_WRITE_BDT: u8 = 0x01u8
+pub const BVLC_FUNC_READ_BDT: u8 = 0x02u8
+pub const BVLC_FUNC_READ_BDT_ACK: u8 = 0x03u8
+pub const BVLC_FUNC_FORWARDED_NPDU: u8 = 0x04u8
+pub const BVLC_FUNC_REGISTER_FOREIGN_DEVICE: u8 = 0x05u8
+pub const BVLC_FUNC_READ_FDT: u8 = 0x06u8
+pub const BVLC_FUNC_READ_FDT_ACK: u8 = 0x07u8
+pub const BVLC_FUNC_DELETE_FDT_ENTRY: u8 = 0x08u8
+pub const BVLC_FUNC_DISTRIBUTE_BROADCAST_TO_NETWORK: u8 = 0x09u8
+pub const BVLC_FUNC_ORIGINAL_UNICAST_NPDU: u8 = 0x0Au8
+pub const BVLC_FUNC_ORIGINAL_BROADCAST_NPDU: u8 = 0x0Bu8
+pub const BVLC_FUNC_SECURE_BVLL: u8 = 0x0Cu8
+
+/// BVLC-Result codes (Annex J.2.1).
+pub const BVLC_RESULT_SUCCESS: u16 = 0x0000u16
+pub const BVLC_RESULT_WRITE_BDT_NAK: u16 = 0x0010u16
+pub const BVLC_RESULT_READ_BDT_NAK: u16 = 0x0020u16
+pub const BVLC_RESULT_REGISTER_FD_NAK: u16 = 0x0030u16
+pub const BVLC_RESULT_READ_FDT_NAK: u16 = 0x0040u16
+pub const BVLC_RESULT_DELETE_FDT_ENTRY_NAK: u16 = 0x0050u16
+pub const BVLC_RESULT_DISTRIBUTE_BROADCAST_NAK: u16 = 0x0060u16
+
+// ---------------------------------------------------------------------------
+// NPDU Constants (ASHRAE 135 Clause 6)
+// ---------------------------------------------------------------------------
+
+/// BACnet NPDU protocol version (`0x01`).
+pub const NPDU_VERSION: u8 = 0x01u8
+
+/// NPDU control octet bitmasks (Clause 6.2.2).
+pub const NPDU_CTRL_NETWORK_MSG: u8 = 0x80u8
+pub const NPDU_CTRL_RESERVED_BIT6: u8 = 0x40u8
+pub const NPDU_CTRL_DEST_SPEC: u8 = 0x20u8
+pub const NPDU_CTRL_RESERVED_BIT4: u8 = 0x10u8
+pub const NPDU_CTRL_SRC_SPEC: u8 = 0x08u8
+pub const NPDU_CTRL_EXPECTING_REPLY: u8 = 0x04u8
+pub const NPDU_CTRL_PRIORITY_MASK: u8 = 0x03u8
+pub const NPDU_CTRL_RESERVED_MASK: u8 = 0x50u8
+
+/// NPDU network priorities (bits 1..0).
+pub const NPDU_PRIORITY_NORMAL: u8 = 0u8
+pub const NPDU_PRIORITY_URGENT: u8 = 1u8
+pub const NPDU_PRIORITY_CRITICAL_EQUIPMENT: u8 = 2u8
+pub const NPDU_PRIORITY_LIFE_SAFETY: u8 = 3u8
+
+/// Special BACnet network numbers.
+pub const NETWORK_LOCAL: u16 = 0x0000u16
+pub const NETWORK_BROADCAST: u16 = 0xFFFFu16
+pub const DEFAULT_HOP_COUNT: u8 = 255u8
+
+/// Network Layer Message Types (Clause 6.2.4).
+pub const NET_MSG_WHO_IS_ROUTER_TO_NETWORK: u8 = 0x00u8
+pub const NET_MSG_I_AM_ROUTER_TO_NETWORK: u8 = 0x01u8
+pub const NET_MSG_I_COULD_BE_ROUTER_TO_NETWORK: u8 = 0x02u8
+pub const NET_MSG_REJECT_MESSAGE_TO_NETWORK: u8 = 0x03u8
+pub const NET_MSG_ROUTER_BUSY_TO_NETWORK: u8 = 0x04u8
+pub const NET_MSG_ROUTER_AVAILABLE_TO_NETWORK: u8 = 0x05u8
+pub const NET_MSG_INITIALIZE_ROUTING_TABLE: u8 = 0x06u8
+pub const NET_MSG_INITIALIZE_ROUTING_TABLE_ACK: u8 = 0x07u8
+pub const NET_MSG_ESTABLISH_CONNECTION_TO_NETWORK: u8 = 0x08u8
+pub const NET_MSG_DISCONNECT_CONNECTION_TO_NETWORK: u8 = 0x09u8
+pub const NET_MSG_WHAT_IS_NETWORK_NUMBER: u8 = 0x12u8
+pub const NET_MSG_NETWORK_NUMBER_IS: u8 = 0x13u8
+
+// ---------------------------------------------------------------------------
+// APDU Constants (ASHRAE 135 Clause 20.1)
+// ---------------------------------------------------------------------------
+
+/// APDU PDU type codes (upper 4 bits of first APDU octet).
+pub const PDU_CONFIRMED_REQUEST: u8 = 0u8
+pub const PDU_UNCONFIRMED_REQUEST: u8 = 1u8
+pub const PDU_SIMPLE_ACK: u8 = 2u8
+pub const PDU_COMPLEX_ACK: u8 = 3u8
+pub const PDU_SEGMENT_ACK: u8 = 4u8
+pub const PDU_ERROR: u8 = 5u8
+pub const PDU_REJECT: u8 = 6u8
+pub const PDU_ABORT: u8 = 7u8
+
+/// Confirmed Service Choices (ASHRAE 135 Clause 21).
+pub const CONFIRMED_ACKNOWLEDGE_ALARM: u8 = 0u8
+pub const CONFIRMED_COV_NOTIFICATION: u8 = 1u8
+pub const CONFIRMED_EVENT_NOTIFICATION: u8 = 2u8
+pub const CONFIRMED_GET_ALARM_SUMMARY: u8 = 3u8
+pub const CONFIRMED_GET_ENROLLMENT_SUMMARY: u8 = 4u8
+pub const CONFIRMED_SUBSCRIBE_COV: u8 = 5u8
+pub const CONFIRMED_ATOMIC_READ_FILE: u8 = 6u8
+pub const CONFIRMED_ATOMIC_WRITE_FILE: u8 = 7u8
+pub const CONFIRMED_ADD_LIST_ELEMENT: u8 = 8u8
+pub const CONFIRMED_REMOVE_LIST_ELEMENT: u8 = 9u8
+pub const CONFIRMED_CREATE_OBJECT: u8 = 10u8
+pub const CONFIRMED_DELETE_OBJECT: u8 = 11u8
+pub const CONFIRMED_READ_PROPERTY: u8 = 12u8
+pub const CONFIRMED_READ_PROPERTY_MULTIPLE: u8 = 14u8
+pub const CONFIRMED_WRITE_PROPERTY: u8 = 15u8
+pub const CONFIRMED_WRITE_PROPERTY_MULTIPLE: u8 = 16u8
+pub const CONFIRMED_DEVICE_COMMUNICATION_CONTROL: u8 = 17u8
+pub const CONFIRMED_PRIVATE_TRANSFER: u8 = 18u8
+pub const CONFIRMED_TEXT_MESSAGE: u8 = 19u8
+pub const CONFIRMED_REINITIALIZE_DEVICE: u8 = 20u8
+pub const CONFIRMED_VT_OPEN: u8 = 21u8
+pub const CONFIRMED_VT_CLOSE: u8 = 22u8
+pub const CONFIRMED_VT_DATA: u8 = 23u8
+pub const CONFIRMED_AUTHENTICATE: u8 = 24u8
+pub const CONFIRMED_REQUEST_KEY: u8 = 25u8
+pub const CONFIRMED_READ_RANGE: u8 = 26u8
+pub const CONFIRMED_LIFE_SAFETY_OPERATION: u8 = 27u8
+pub const CONFIRMED_SUBSCRIBE_COV_PROPERTY: u8 = 28u8
+pub const CONFIRMED_GET_EVENT_INFORMATION: u8 = 29u8
+pub const CONFIRMED_AUTH_REQUEST: u8 = 34u8
+
+/// Unconfirmed Service Choices (ASHRAE 135 Clause 21).
+pub const UNCONFIRMED_I_AM: u8 = 0u8
+pub const UNCONFIRMED_I_HAVE: u8 = 1u8
+pub const UNCONFIRMED_COV_NOTIFICATION: u8 = 2u8
+pub const UNCONFIRMED_EVENT_NOTIFICATION: u8 = 3u8
+pub const UNCONFIRMED_PRIVATE_TRANSFER: u8 = 4u8
+pub const UNCONFIRMED_TEXT_MESSAGE: u8 = 5u8
+pub const UNCONFIRMED_TIME_SYNCHRONIZATION: u8 = 6u8
+pub const UNCONFIRMED_WHO_HAS: u8 = 7u8
+pub const UNCONFIRMED_WHO_IS: u8 = 8u8
+pub const UNCONFIRMED_UTC_TIME_SYNCHRONIZATION: u8 = 9u8
+pub const UNCONFIRMED_WRITE_GROUP: u8 = 10u8
+pub const UNCONFIRMED_COV_NOTIFICATION_MULTIPLE: u8 = 11u8
+pub const UNCONFIRMED_AUDIT_NOTIFICATION: u8 = 12u8
+pub const UNCONFIRMED_WHO_AM_I: u8 = 13u8
+pub const UNCONFIRMED_YOU_ARE: u8 = 14u8
+
+/// BACnet Error Classes (Clause 18 / Clause 21).
+pub const ERROR_CLASS_DEVICE: u32 = 0u32
+pub const ERROR_CLASS_OBJECT: u32 = 1u32
+pub const ERROR_CLASS_PROPERTY: u32 = 2u32
+pub const ERROR_CLASS_RESOURCES: u32 = 3u32
+pub const ERROR_CLASS_SECURITY: u32 = 4u32
+pub const ERROR_CLASS_SERVICES: u32 = 5u32
+pub const ERROR_CLASS_VT: u32 = 6u32
+pub const ERROR_CLASS_COMMUNICATION: u32 = 7u32
+
+/// Common BACnet Error Codes (Clause 18 / Clause 21).
+pub const ERROR_CODE_OTHER: u32 = 0u32
+pub const ERROR_CODE_CONFIGURATION_IN_PROGRESS: u32 = 2u32
+pub const ERROR_CODE_DEVICE_BUSY: u32 = 3u32
+pub const ERROR_CODE_DYNAMIC_CREATION_NOT_SUPPORTED: u32 = 4u32
+pub const ERROR_CODE_FILE_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_CODE_INCONSISTENT_PARAMETERS: u32 = 7u32
+pub const ERROR_CODE_INVALID_DATA_TYPE: u32 = 9u32
+pub const ERROR_CODE_INVALID_PARAMETER_DATA_TYPE: u32 = 13u32
+pub const ERROR_CODE_MISSING_REQUIRED_PARAMETER: u32 = 16u32
+pub const ERROR_CODE_NO_SPACE_FOR_OBJECT: u32 = 18u32
+pub const ERROR_CODE_NO_SPACE_TO_WRITE_PROPERTY: u32 = 20u32
+pub const ERROR_CODE_OPERATIONAL_PROBLEM: u32 = 25u32
+pub const ERROR_CODE_PASSWORD_FAILURE: u32 = 26u32
+pub const ERROR_CODE_READ_ACCESS_DENIED: u32 = 27u32
+pub const ERROR_CODE_SERVICE_REQUEST_DENIED: u32 = 29u32
+pub const ERROR_CODE_TIMEOUT: u32 = 30u32
+pub const ERROR_CODE_UNKNOWN_OBJECT: u32 = 31u32
+pub const ERROR_CODE_UNKNOWN_PROPERTY: u32 = 32u32
+pub const ERROR_CODE_UNSUPPORTED_OBJECT_TYPE: u32 = 36u32
+pub const ERROR_CODE_VALUE_OUT_OF_RANGE: u32 = 37u32
+pub const ERROR_CODE_WRITE_ACCESS_DENIED: u32 = 40u32
+pub const ERROR_CODE_CHARACTER_SET_NOT_SUPPORTED: u32 = 41u32
+pub const ERROR_CODE_INVALID_ARRAY_INDEX: u32 = 42u32
+pub const ERROR_CODE_COV_SUBSCRIPTION_FAILED: u32 = 43u32
+pub const ERROR_CODE_NOT_COV_PROPERTY: u32 = 44u32
+pub const ERROR_CODE_OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED: u32 = 45u32
+pub const ERROR_CODE_DATATYPE_NOT_SUPPORTED: u32 = 47u32
+pub const ERROR_CODE_PROPERTY_IS_NOT_AN_ARRAY: u32 = 50u32
+
+/// BACnet Reject Reasons (Clause 21 `BACnetRejectReason`).
+pub const REJECT_OTHER: u8 = 0u8
+pub const REJECT_BUFFER_OVERFLOW: u8 = 1u8
+pub const REJECT_INCONSISTENT_PARAMETERS: u8 = 2u8
+pub const REJECT_INVALID_PARAMETER_DATA_TYPE: u8 = 3u8
+pub const REJECT_INVALID_TAG: u8 = 4u8
+pub const REJECT_MISSING_REQUIRED_PARAMETER: u8 = 5u8
+pub const REJECT_PARAMETER_OUT_OF_RANGE: u8 = 6u8
+pub const REJECT_TOO_MANY_ARGUMENTS: u8 = 7u8
+pub const REJECT_UNDEFINED_ENUMERATION: u8 = 8u8
+pub const REJECT_UNRECOGNIZED_SERVICE: u8 = 9u8
+pub const REJECT_INVALID_DATA_ENCODING: u8 = 10u8
+
+/// BACnet Abort Reasons (Clause 21 `BACnetAbortReason`).
+pub const ABORT_OTHER: u8 = 0u8
+pub const ABORT_BUFFER_OVERFLOW: u8 = 1u8
+pub const ABORT_INVALID_APDU_IN_THIS_STATE: u8 = 2u8
+pub const ABORT_PREEMPTED_BY_HIGHER_PRIORITY_TASK: u8 = 3u8
+pub const ABORT_SEGMENTATION_NOT_SUPPORTED: u8 = 4u8
+pub const ABORT_SECURITY_ERROR: u8 = 5u8
+pub const ABORT_INSUFFICIENT_SECURITY: u8 = 6u8
+pub const ABORT_WINDOW_SIZE_OUT_OF_RANGE: u8 = 7u8
+pub const ABORT_APPLICATION_EXCEEDED_REPLY_TIME: u8 = 8u8
+pub const ABORT_OUT_OF_RESOURCES: u8 = 9u8
+pub const ABORT_TSM_TIMEOUT: u8 = 10u8
+pub const ABORT_APDU_TOO_LONG: u8 = 11u8
+
+// ---------------------------------------------------------------------------
+// ASN.1 Tag, Charset, Object Type, and Property Constants (Clause 20.2 / 21)
+// ---------------------------------------------------------------------------
+
+/// Application tag numbers (`0..=12`).
+pub const TAG_APP_NULL: u32 = 0u32
+pub const TAG_APP_BOOLEAN: u32 = 1u32
+pub const TAG_APP_UNSIGNED: u32 = 2u32
+pub const TAG_APP_SIGNED: u32 = 3u32
+pub const TAG_APP_REAL: u32 = 4u32
+pub const TAG_APP_DOUBLE: u32 = 5u32
+pub const TAG_APP_OCTET_STRING: u32 = 6u32
+pub const TAG_APP_CHARACTER_STRING: u32 = 7u32
+pub const TAG_APP_BIT_STRING: u32 = 8u32
+pub const TAG_APP_ENUMERATED: u32 = 9u32
+pub const TAG_APP_DATE: u32 = 10u32
+pub const TAG_APP_TIME: u32 = 11u32
+pub const TAG_APP_OBJECT_IDENTIFIER: u32 = 12u32
+
+/// Maximum valid BACnet tag number (Clause 20.2.1.2).
+pub const MAX_TAG_NUMBER: u32 = 254u32
+
+/// Maximum constructed tag nesting depth guarded by zero-alloc scanners.
+pub const MAX_TAG_DEPTH: u32 = 32u32
+
+/// CharacterString charset indicators (Clause 20.2.9).
+pub const CHARSET_UTF8: u8 = 0x00u8
+pub const CHARSET_DBCS: u8 = 0x01u8
+pub const CHARSET_JIS_X0208: u8 = 0x02u8
+pub const CHARSET_UCS4: u8 = 0x03u8
+pub const CHARSET_UCS2: u8 = 0x04u8
+pub const CHARSET_ISO_8859_1: u8 = 0x05u8
+
+/// Special sentinels and field bounds.
+pub const BACNET_ARRAY_ALL: u32 = 0xFFFF_FFFFu32
+pub const DATE_TIME_UNSPECIFIED: u8 = 0xFFu8
+pub const MAX_OBJECT_TYPE: u32 = 0x3FFu32
+pub const MAX_OBJECT_INSTANCE: u32 = 0x3F_FFFFu32
+
+/// Standard BACnet Object Types (Clause 21.6 `BACnetObjectType`).
+pub const OBJ_ANALOG_INPUT: u32 = 0u32
+pub const OBJ_ANALOG_OUTPUT: u32 = 1u32
+pub const OBJ_ANALOG_VALUE: u32 = 2u32
+pub const OBJ_BINARY_INPUT: u32 = 3u32
+pub const OBJ_BINARY_OUTPUT: u32 = 4u32
+pub const OBJ_BINARY_VALUE: u32 = 5u32
+pub const OBJ_CALENDAR: u32 = 6u32
+pub const OBJ_COMMAND: u32 = 7u32
+pub const OBJ_DEVICE: u32 = 8u32
+pub const OBJ_EVENT_ENROLLMENT: u32 = 9u32
+pub const OBJ_FILE: u32 = 10u32
+pub const OBJ_GROUP: u32 = 11u32
+pub const OBJ_LOOP: u32 = 12u32
+pub const OBJ_MULTI_STATE_INPUT: u32 = 13u32
+pub const OBJ_MULTI_STATE_OUTPUT: u32 = 14u32
+pub const OBJ_NOTIFICATION_CLASS: u32 = 15u32
+pub const OBJ_PROGRAM: u32 = 16u32
+pub const OBJ_SCHEDULE: u32 = 17u32
+pub const OBJ_AVERAGING: u32 = 18u32
+pub const OBJ_MULTI_STATE_VALUE: u32 = 19u32
+pub const OBJ_TREND_LOG: u32 = 20u32
+pub const OBJ_LIFE_SAFETY_POINT: u32 = 21u32
+pub const OBJ_LIFE_SAFETY_ZONE: u32 = 22u32
+pub const OBJ_ACCUMULATOR: u32 = 23u32
+pub const OBJ_PULSE_CONVERTER: u32 = 24u32
+pub const OBJ_EVENT_LOG: u32 = 25u32
+pub const OBJ_GLOBAL_GROUP: u32 = 26u32
+pub const OBJ_TREND_LOG_MULTIPLE: u32 = 27u32
+pub const OBJ_LOAD_CONTROL: u32 = 28u32
+pub const OBJ_STRUCTURED_VIEW: u32 = 29u32
+pub const OBJ_ACCESS_DOOR: u32 = 30u32
+pub const OBJ_TIMER: u32 = 31u32
+pub const OBJ_BITSTRING_VALUE: u32 = 39u32
+pub const OBJ_CHARACTERSTRING_VALUE: u32 = 40u32
+pub const OBJ_DATE_VALUE: u32 = 42u32
+pub const OBJ_DATETIME_VALUE: u32 = 44u32
+pub const OBJ_INTEGER_VALUE: u32 = 45u32
+pub const OBJ_LARGE_ANALOG_VALUE: u32 = 46u32
+pub const OBJ_OCTETSTRING_VALUE: u32 = 47u32
+pub const OBJ_POSITIVE_INTEGER_VALUE: u32 = 48u32
+pub const OBJ_TIME_VALUE: u32 = 50u32
+pub const OBJ_CHANNEL: u32 = 53u32
+pub const OBJ_LIGHTING_OUTPUT: u32 = 54u32
+pub const OBJ_BINARY_LIGHTING_OUTPUT: u32 = 55u32
+pub const OBJ_NETWORK_PORT: u32 = 56u32
+
+/// Common BACnet Property Identifiers (Clause 21.6 `BACnetPropertyIdentifier`).
+pub const PROP_ACTIVE_TEXT: u32 = 4u32
+pub const PROP_ALL: u32 = 8u32
+pub const PROP_APPLICATION_SOFTWARE_VERSION: u32 = 12u32
+pub const PROP_COV_INCREMENT: u32 = 22u32
+pub const PROP_DEADBAND: u32 = 25u32
+pub const PROP_DESCRIPTION: u32 = 28u32
+pub const PROP_EVENT_STATE: u32 = 36u32
+pub const PROP_FIRMWARE_REVISION: u32 = 44u32
+pub const PROP_HIGH_LIMIT: u32 = 45u32
+pub const PROP_INACTIVE_TEXT: u32 = 46u32
+pub const PROP_LOCAL_DATE: u32 = 56u32
+pub const PROP_LOCAL_TIME: u32 = 57u32
+pub const PROP_LOCATION: u32 = 58u32
+pub const PROP_LOW_LIMIT: u32 = 59u32
+pub const PROP_MAX_APDU_LENGTH_ACCEPTED: u32 = 62u32
+pub const PROP_MODEL_NAME: u32 = 70u32
+pub const PROP_NUMBER_OF_STATES: u32 = 74u32
+pub const PROP_OBJECT_IDENTIFIER: u32 = 75u32
+pub const PROP_OBJECT_LIST: u32 = 76u32
+pub const PROP_OBJECT_NAME: u32 = 77u32
+pub const PROP_OBJECT_TYPE: u32 = 79u32
+pub const PROP_OPTIONAL: u32 = 80u32
+pub const PROP_OUT_OF_SERVICE: u32 = 81u32
+pub const PROP_PRESENT_VALUE: u32 = 85u32
+pub const PROP_PRIORITY_ARRAY: u32 = 87u32
+pub const PROP_PROTOCOL_VERSION: u32 = 98u32
+pub const PROP_RELIABILITY: u32 = 103u32
+pub const PROP_RELINQUISH_DEFAULT: u32 = 104u32
+pub const PROP_REQUIRED: u32 = 105u32
+pub const PROP_SEGMENTATION_SUPPORTED: u32 = 107u32
+pub const PROP_STATE_TEXT: u32 = 110u32
+pub const PROP_STATUS_FLAGS: u32 = 111u32
+pub const PROP_SYSTEM_STATUS: u32 = 112u32
+pub const PROP_UNITS: u32 = 117u32
+pub const PROP_VENDOR_IDENTIFIER: u32 = 120u32
+pub const PROP_VENDOR_NAME: u32 = 121u32
+pub const PROP_PROTOCOL_REVISION: u32 = 139u32
+pub const PROP_DATABASE_REVISION: u32 = 155u32
+
+/// BACnet segmentation capability enumeration (`BACnetSegmentation`).
+@derive(Copy, Eq, Show)
+pub enum Segmentation {
+    Both
+    Transmit
+    Receive
+    NoSegmentation
+}
+
+/// Convert a wire integer (`0..=3`) to `Segmentation`.
+pub fn Segmentation.from_u32(v: u32) -> Segmentation fails { BacnetError } {
+    match v {
+        0u32 => .Both,
+        1u32 => .Transmit,
+        2u32 => .Receive,
+        3u32 => .NoSegmentation,
+        _ => fail .InvalidSegmentation { value: v },
+    }
+}
+
+/// Convert `Segmentation` to its wire integer (`0..=3`).
+@inline(always)
+pub fn Segmentation.to_u32(s: Segmentation) -> u32 {
+    match s {
+        .Both => 0u32,
+        .Transmit => 1u32,
+        .Receive => 2u32,
+        .NoSegmentation => 3u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Mnemonic Lookups
+// ---------------------------------------------------------------------------
+
+/// Return the standard BACnet mnemonic for an object type code.
+pub fn object_type_name(object_type: u32) -> str {
+    match object_type {
+        0u32 => "analog-input",
+        1u32 => "analog-output",
+        2u32 => "analog-value",
+        3u32 => "binary-input",
+        4u32 => "binary-output",
+        5u32 => "binary-value",
+        6u32 => "calendar",
+        7u32 => "command",
+        8u32 => "device",
+        9u32 => "event-enrollment",
+        10u32 => "file",
+        11u32 => "group",
+        12u32 => "loop",
+        13u32 => "multi-state-input",
+        14u32 => "multi-state-output",
+        15u32 => "notification-class",
+        16u32 => "program",
+        17u32 => "schedule",
+        18u32 => "averaging",
+        19u32 => "multi-state-value",
+        20u32 => "trend-log",
+        21u32 => "life-safety-point",
+        22u32 => "life-safety-zone",
+        23u32 => "accumulator",
+        24u32 => "pulse-converter",
+        25u32 => "event-log",
+        26u32 => "global-group",
+        27u32 => "trend-log-multiple",
+        28u32 => "load-control",
+        29u32 => "structured-view",
+        30u32 => "access-door",
+        31u32 => "timer",
+        39u32 => "bitstring-value",
+        40u32 => "characterstring-value",
+        42u32 => "date-value",
+        44u32 => "datetime-value",
+        45u32 => "integer-value",
+        46u32 => "large-analog-value",
+        47u32 => "octetstring-value",
+        48u32 => "positive-integer-value",
+        50u32 => "time-value",
+        53u32 => "channel",
+        54u32 => "lighting-output",
+        55u32 => "binary-lighting-output",
+        56u32 => "network-port",
+        _ => "proprietary-or-reserved",
+    }
+}
+
+/// Return the standard BACnet mnemonic for a common property identifier.
+pub fn property_name(property_id: u32) -> str {
+    match property_id {
+        4u32 => "active-text",
+        8u32 => "all",
+        12u32 => "application-software-version",
+        22u32 => "cov-increment",
+        25u32 => "deadband",
+        28u32 => "description",
+        36u32 => "event-state",
+        44u32 => "firmware-revision",
+        45u32 => "high-limit",
+        46u32 => "inactive-text",
+        56u32 => "local-date",
+        57u32 => "local-time",
+        58u32 => "location",
+        59u32 => "low-limit",
+        62u32 => "max-apdu-length-accepted",
+        70u32 => "model-name",
+        74u32 => "number-of-states",
+        75u32 => "object-identifier",
+        76u32 => "object-list",
+        77u32 => "object-name",
+        79u32 => "object-type",
+        80u32 => "optional",
+        81u32 => "out-of-service",
+        85u32 => "present-value",
+        87u32 => "priority-array",
+        98u32 => "protocol-version",
+        103u32 => "reliability",
+        104u32 => "relinquish-default",
+        105u32 => "required",
+        107u32 => "segmentation-supported",
+        110u32 => "state-text",
+        111u32 => "status-flags",
+        112u32 => "system-status",
+        117u32 => "units",
+        120u32 => "vendor-identifier",
+        121u32 => "vendor-name",
+        139u32 => "protocol-revision",
+        155u32 => "database-revision",
+        _ => "unknown-property",
+    }
+}
+
+/// Return the standard BACnet mnemonic for a confirmed service choice.
+pub fn confirmed_service_name(choice: u8) -> str {
+    match choice {
+        0u8 => "acknowledge-alarm",
+        1u8 => "confirmed-cov-notification",
+        2u8 => "confirmed-event-notification",
+        3u8 => "get-alarm-summary",
+        4u8 => "get-enrollment-summary",
+        5u8 => "subscribe-cov",
+        6u8 => "atomic-read-file",
+        7u8 => "atomic-write-file",
+        8u8 => "add-list-element",
+        9u8 => "remove-list-element",
+        10u8 => "create-object",
+        11u8 => "delete-object",
+        12u8 => "read-property",
+        14u8 => "read-property-multiple",
+        15u8 => "write-property",
+        16u8 => "write-property-multiple",
+        17u8 => "device-communication-control",
+        18u8 => "confirmed-private-transfer",
+        19u8 => "confirmed-text-message",
+        20u8 => "reinitialize-device",
+        21u8 => "vt-open",
+        22u8 => "vt-close",
+        23u8 => "vt-data",
+        24u8 => "authenticate",
+        25u8 => "request-key",
+        26u8 => "read-range",
+        27u8 => "life-safety-operation",
+        28u8 => "subscribe-cov-property",
+        29u8 => "get-event-information",
+        34u8 => "auth-request",
+        _ => "unknown-confirmed-service",
+    }
+}
+
+/// Return the standard BACnet mnemonic for an unconfirmed service choice.
+pub fn unconfirmed_service_name(choice: u8) -> str {
+    match choice {
+        0u8 => "i-am",
+        1u8 => "i-have",
+        2u8 => "unconfirmed-cov-notification",
+        3u8 => "unconfirmed-event-notification",
+        4u8 => "unconfirmed-private-transfer",
+        5u8 => "unconfirmed-text-message",
+        6u8 => "time-synchronization",
+        7u8 => "who-has",
+        8u8 => "who-is",
+        9u8 => "utc-time-synchronization",
+        10u8 => "write-group",
+        11u8 => "unconfirmed-cov-notification-multiple",
+        12u8 => "unconfirmed-audit-notification",
+        13u8 => "who-am-i",
+        14u8 => "you-are",
+        _ => "unknown-unconfirmed-service",
+    }
+}
+
+/// Return the standard BACnet mnemonic for an error class.
+pub fn error_class_name(error_class: u32) -> str {
+    match error_class {
+        0u32 => "device",
+        1u32 => "object",
+        2u32 => "property",
+        3u32 => "resources",
+        4u32 => "security",
+        5u32 => "services",
+        6u32 => "vt",
+        7u32 => "communication",
+        _ => "proprietary",
+    }
+}
+
+/// Return the standard BACnet mnemonic for a reject reason.
+pub fn reject_reason_name(reason: u8) -> str {
+    match reason {
+        0u8 => "other",
+        1u8 => "buffer-overflow",
+        2u8 => "inconsistent-parameters",
+        3u8 => "invalid-parameter-data-type",
+        4u8 => "invalid-tag",
+        5u8 => "missing-required-parameter",
+        6u8 => "parameter-out-of-range",
+        7u8 => "too-many-arguments",
+        8u8 => "undefined-enumeration",
+        9u8 => "unrecognized-service",
+        10u8 => "invalid-data-encoding",
+        _ => "proprietary-or-reserved",
+    }
+}
+
+/// Return the standard BACnet mnemonic for an abort reason.
+pub fn abort_reason_name(reason: u8) -> str {
+    match reason {
+        0u8 => "other",
+        1u8 => "buffer-overflow",
+        2u8 => "invalid-apdu-in-this-state",
+        3u8 => "preempted-by-higher-priority-task",
+        4u8 => "segmentation-not-supported",
+        5u8 => "security-error",
+        6u8 => "insufficient-security",
+        7u8 => "window-size-out-of-range",
+        8u8 => "application-exceeded-reply-time",
+        9u8 => "out-of-resources",
+        10u8 => "tsm-timeout",
+        11u8 => "apdu-too-long",
+        _ => "proprietary-or-reserved",
+    }
+}

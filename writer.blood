@@ -1,0 +1,1487 @@
+/// Canonical ASHRAE 135 BACnet wire encoders:
+/// - Zero-allocation `SliceBacnetWriter` operating directly into a caller-owned `mut [u8]` slice
+///   (proven under `@budget(max_heap_allocs: 0)`).
+/// - Growable `BacnetWriter` backed by `std.bytes.Bytes` with identical wire output and automatic
+///   16-bit Big-Endian BVLC length backpatching.
+namespace bacnet_wire
+
+// ---------------------------------------------------------------------------
+// Shared Minimal-Width Integer Encoding Helpers (`0` alloc)
+// ---------------------------------------------------------------------------
+
+/// Compute the minimal big-endian unsigned byte width (`1..=8`) and return `(buf, start_idx)`.
+@inline(always)
+priv fn minimal_unsigned_be(value: u64) -> ([u8; 8], u64) {
+    let all: [u8; 8] = [
+        ((value >> 56u64) & 0xFFu64).to_u8(),
+        ((value >> 48u64) & 0xFFu64).to_u8(),
+        ((value >> 40u64) & 0xFFu64).to_u8(),
+        ((value >> 32u64) & 0xFFu64).to_u8(),
+        ((value >> 24u64) & 0xFFu64).to_u8(),
+        ((value >> 16u64) & 0xFFu64).to_u8(),
+        ((value >> 8u64) & 0xFFu64).to_u8(),
+        (value & 0xFFu64).to_u8(),
+    ]
+    if value == 0u64 {
+        return (all, 7u64)
+    }
+    let start: u64 = 0u64
+    while start < 7u64 && all[start] == 0u8 {
+        start += 1u64
+    }
+    (all, start)
+}
+
+/// Compute the minimal big-endian two's-complement signed byte width (`1..=8`).
+@inline(always)
+@overflow(wrap)
+priv fn minimal_signed_be(value: i64) -> ([u8; 8], u64) {
+    let u: u64 = value.to_u64()
+    let all: [u8; 8] = [
+        ((u >> 56u64) & 0xFFu64).to_u8(),
+        ((u >> 48u64) & 0xFFu64).to_u8(),
+        ((u >> 40u64) & 0xFFu64).to_u8(),
+        ((u >> 32u64) & 0xFFu64).to_u8(),
+        ((u >> 24u64) & 0xFFu64).to_u8(),
+        ((u >> 16u64) & 0xFFu64).to_u8(),
+        ((u >> 8u64) & 0xFFu64).to_u8(),
+        (u & 0xFFu64).to_u8(),
+    ]
+    let start: u64 = 0u64
+    while start < 7u64 {
+        let cur: u8 = all[start]
+        let next_neg: bool = (all[start + 1u64] & 0x80u8) != 0u8
+        let redundant: bool = (cur == 0x00u8 && !next_neg) || (cur == 0xFFu8 && next_neg)
+        if redundant {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    (all, start)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation `SliceBacnetWriter`
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation BACnet wire writer targeting a caller-provided mutable `[u8]` slice.
+@derive(Copy, Eq, Show)
+pub struct SliceBacnetWriter {
+    pub pos: u64
+}
+
+/// Create a `SliceBacnetWriter` positioned at offset `0`.
+@inline(always)
+pub fn SliceBacnetWriter.new() -> SliceBacnetWriter {
+    SliceBacnetWriter { pos: 0u64 }
+}
+
+/// Return total bytes written so far.
+@inline(always)
+pub fn SliceBacnetWriter.written_len(w: SliceBacnetWriter) -> u64 {
+    w.pos
+}
+
+/// Ensure at least `need` writable bytes remain in `out`.
+@inline(always)
+priv fn SliceBacnetWriter.ensure(w: SliceBacnetWriter, out: [u8], need: u64) fails { BacnetError } {
+    if w.pos > out.len() || out.len() - w.pos < need {
+        let avail: u64 = if w.pos <= out.len() { out.len() - w.pos } else { 0u64 }
+        fail .BufferTooSmall { needed: need, available: avail }
+    }
+}
+
+/// Write a single byte into `out`.
+@inline(always)
+pub fn SliceBacnetWriter.write_u8(mut w: SliceBacnetWriter, mut out: [u8], b: u8) fails { BacnetError } {
+    w.ensure(out, 1u64)?
+    out[w.pos] = b
+    w.pos += 1u64
+}
+
+/// Write a 16-bit Big-Endian unsigned integer into `out`.
+@inline(always)
+pub fn SliceBacnetWriter.write_u16_be(mut w: SliceBacnetWriter, mut out: [u8], v: u16) fails { BacnetError } {
+    w.ensure(out, 2u64)?
+    std.bytes.store_u16_be_slice(mut out, w.pos, v)
+    w.pos += 2u64
+}
+
+/// Write a 32-bit Big-Endian unsigned integer into `out`.
+@inline(always)
+pub fn SliceBacnetWriter.write_u32_be(mut w: SliceBacnetWriter, mut out: [u8], v: u32) fails { BacnetError } {
+    w.ensure(out, 4u64)?
+    std.bytes.store_u32_be_slice(mut out, w.pos, v)
+    w.pos += 4u64
+}
+
+/// Write a 64-bit Big-Endian unsigned integer into `out`.
+@inline(always)
+pub fn SliceBacnetWriter.write_u64_be(mut w: SliceBacnetWriter, mut out: [u8], v: u64) fails { BacnetError } {
+    w.ensure(out, 8u64)?
+    std.bytes.store_u64_be_slice(mut out, w.pos, v)
+    w.pos += 8u64
+}
+
+/// Copy raw bytes into `out`.
+pub fn SliceBacnetWriter.write_bytes(mut w: SliceBacnetWriter, mut out: [u8], src: [u8]) fails { BacnetError } {
+    let n: u64 = src.len()
+    w.ensure(out, n)?
+    let p: u64 = w.pos
+    let i: u64 = 0u64
+    while i < n {
+        out[p + i] = src[i]
+        i += 1u64
+    }
+    w.pos = p + n
+}
+
+/// Copy raw UTF-8 bytes of a `str` into `out` with 0 heap allocations.
+pub fn SliceBacnetWriter.write_str_bytes(mut w: SliceBacnetWriter, mut out: [u8], s: str) fails { BacnetError } {
+    let n: u64 = s.len()
+    w.ensure(out, n)?
+    let p: u64 = w.pos
+    let i: u64 = 0u64
+    while i < n {
+        out[p + i] = s.byte(i)
+        i += 1u64
+    }
+    w.pos = p + n
+}
+
+// --- BVLC Framing (`SliceBacnetWriter`) ---
+
+/// Begin a BVLC frame header (`0x81`, `func`, placeholder length `4`) and return its start mark.
+pub fn SliceBacnetWriter.begin_bvlc(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    func: BvlcFunction,
+) -> u64 fails { BacnetError } {
+    w.ensure(out, BVLC_HEADER_LEN)?
+    let mark: u64 = w.pos
+    out[mark] = BVLC_TYPE_BACNET_IP
+    out[mark + 1u64] = func.to_u8()
+    std.bytes.store_u16_be_slice(mut out, mark + 2u64, 4u16)
+    w.pos = mark + BVLC_HEADER_LEN
+    mark
+}
+
+/// Begin a `Forwarded-NPDU` BVLC frame header + 6-byte originating IPv4:port, returning start mark.
+pub fn SliceBacnetWriter.begin_bvlc_forwarded(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    origin: BvlcOriginAddr,
+) -> u64 fails { BacnetError } {
+    let mark: u64 = w.begin_bvlc(mut out, .ForwardedNpdu)?
+    w.ensure(out, 6u64)?
+    let p: u64 = w.pos
+    out[p] = origin.ip[0u64]
+    out[p + 1u64] = origin.ip[1u64]
+    out[p + 2u64] = origin.ip[2u64]
+    out[p + 3u64] = origin.ip[3u64]
+    std.bytes.store_u16_be_slice(mut out, p + 4u64, origin.port)
+    w.pos = p + 6u64
+    mark
+}
+
+/// Backpatch the 16-bit Big-Endian BVLC frame length at `mark`.
+pub fn SliceBacnetWriter.end_bvlc(
+    w: SliceBacnetWriter,
+    mut out: [u8],
+    mark: u64,
+) fails { BacnetError } {
+    if w.pos < mark + BVLC_HEADER_LEN || w.pos > out.len() {
+        fail .ValueOutOfRange
+    }
+    let flen: u64 = w.pos - mark
+    if flen > 65535u64 {
+        fail .ValueOutOfRange
+    }
+    std.bytes.store_u16_be_slice(mut out, mark + 2u64, flen.to_u16())
+}
+
+/// Write a complete 6-byte `BVLC-Result` frame (`0` alloc).
+pub fn SliceBacnetWriter.write_bvlc_result(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    code: u16,
+) fails { BacnetError } {
+    let mark: u64 = w.begin_bvlc(mut out, .Result)?
+    w.write_u16_be(mut out, code)?
+    w.end_bvlc(mut out, mark)?
+}
+
+/// Write a complete 6-byte `Register-Foreign-Device` frame (`0` alloc).
+pub fn SliceBacnetWriter.write_bvlc_register_foreign_device(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    ttl_seconds: u16,
+) fails { BacnetError } {
+    let mark: u64 = w.begin_bvlc(mut out, .RegisterForeignDevice)?
+    w.write_u16_be(mut out, ttl_seconds)?
+    w.end_bvlc(mut out, mark)?
+}
+
+/// Write a complete 10-byte `Delete-Foreign-Device-Table-Entry` frame (`0` alloc).
+pub fn SliceBacnetWriter.write_bvlc_delete_fdt_entry(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    addr: BvlcOriginAddr,
+) fails { BacnetError } {
+    let mark: u64 = w.begin_bvlc(mut out, .DeleteForeignDeviceTableEntry)?
+    w.write_bytes(mut out, addr.ip)?
+    w.write_u16_be(mut out, addr.port)?
+    w.end_bvlc(mut out, mark)?
+}
+
+// --- NPDU Writing (`SliceBacnetWriter`) ---
+
+/// Write an NPDU header with optional destination/source network addresses and hop count (`0` alloc).
+/// Destination (`0x20`) and source (`0x08`) bits in `control` are automatically aligned with `dest` and `src`.
+pub fn SliceBacnetWriter.write_npdu(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    control: NpduControl,
+    dest: Option<NetworkAddrView>,
+    src: Option<NetworkAddrView>,
+    hop_count: Option<u8>,
+) fails { BacnetError } {
+    let has_dest: bool = dest.is_some()
+    let has_src: bool = src.is_some()
+    let ctrl_raw: u8 = control.raw & (0xFFu8 ^ NPDU_CTRL_DEST_SPEC ^ NPDU_CTRL_SRC_SPEC ^ NPDU_CTRL_RESERVED_MASK)
+    if has_dest { ctrl_raw = ctrl_raw | NPDU_CTRL_DEST_SPEC }
+    if has_src { ctrl_raw = ctrl_raw | NPDU_CTRL_SRC_SPEC }
+    w.write_u8(mut out, NPDU_VERSION)?
+    w.write_u8(mut out, ctrl_raw)?
+    if dest is .Some(d) {
+        if d.addr.len() > 255u64 {
+            fail .ValueOutOfRange
+        }
+        w.write_u16_be(mut out, d.net)?
+        w.write_u8(mut out, d.addr.len().to_u8())?
+        w.write_bytes(mut out, d.addr)?
+    }
+    if src is .Some(s) {
+        if s.net == NETWORK_LOCAL || s.net == NETWORK_BROADCAST || s.addr.is_empty() || s.addr.len() > 255u64 {
+            fail .InvalidNpduAddress { reason: 1u8 }
+        }
+        w.write_u16_be(mut out, s.net)?
+        w.write_u8(mut out, s.addr.len().to_u8())?
+        w.write_bytes(mut out, s.addr)?
+    }
+    if has_dest {
+        w.write_u8(mut out, hop_count ?? DEFAULT_HOP_COUNT)?
+    }
+}
+
+/// Write a 2-byte local NPDU header (version `0x01`, no DNET/SNET).
+pub fn SliceBacnetWriter.write_npdu_local(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    expecting_reply: bool,
+    priority: u8,
+) fails { BacnetError } {
+    w.write_npdu(mut out, NpduControl.local(expecting_reply, priority), .None, .None, .None)?
+}
+
+/// Write a 6-byte global broadcast NPDU header (`DNET = 0xFFFF`, `DLEN = 0`, `HopCount`).
+pub fn SliceBacnetWriter.write_npdu_global_broadcast(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    hop_count: u8,
+) fails { BacnetError } {
+    let empty: [u8; 0] = []
+    let dest: NetworkAddrView = NetworkAddrView { net: NETWORK_BROADCAST, addr: empty }
+    w.write_npdu(mut out, NpduControl.new(NPDU_PRIORITY_NORMAL), .Some(dest), .None, .Some(hop_count))?
+}
+
+/// Write a Network Layer Message payload (type byte + optional 2-byte vendor ID + payload).
+pub fn SliceBacnetWriter.write_network_message(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    msg_type: NetworkMessageType,
+    vendor_id: Option<u16>,
+    payload: [u8],
+) fails { BacnetError } {
+    w.write_u8(mut out, msg_type.to_u8())?
+    if msg_type is .Proprietary { .. } {
+        let vid: u16 = vendor_id ?? { fail .InvalidNetworkMessageType { msg_type: msg_type.to_u8() } }
+        w.write_u16_be(mut out, vid)?
+    }
+    w.write_bytes(mut out, payload)?
+}
+
+// --- APDU Headers for All 8 PDU Types (`SliceBacnetWriter`) ---
+
+/// Write a `ConfirmedRequest` APDU header (type `0`).
+pub fn SliceBacnetWriter.write_apdu_confirmed_request_header(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    flags: ConfirmedReqFlags,
+    max_segments: MaxSegments,
+    max_response_size: MaxApduSize,
+    invoke_id: u8,
+    sequence_number: Option<u8>,
+    proposed_window_size: Option<u8>,
+    service_choice: u8,
+) fails { BacnetError } {
+    let pdu0: u8 = (PDU_CONFIRMED_REQUEST << 4u8)
+    if flags.segmented { pdu0 = pdu0 | 0x08u8 }
+    if flags.more_follows { pdu0 = pdu0 | 0x04u8 }
+    if flags.segmented_response_accepted { pdu0 = pdu0 | 0x02u8 }
+    let max_info: u8 = (max_segments.to_u8() << 4u8) | (max_response_size.to_u8() & 0x0Fu8)
+    w.write_u8(mut out, pdu0)?
+    w.write_u8(mut out, max_info)?
+    w.write_u8(mut out, invoke_id)?
+    if flags.segmented {
+        w.write_u8(mut out, sequence_number ?? 0u8)?
+        w.write_u8(mut out, proposed_window_size ?? 1u8)?
+    }
+    w.write_u8(mut out, service_choice)?
+}
+
+/// Write an `UnconfirmedRequest` APDU header (type `1`).
+pub fn SliceBacnetWriter.write_apdu_unconfirmed_request_header(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    service_choice: u8,
+) fails { BacnetError } {
+    w.write_u8(mut out, PDU_UNCONFIRMED_REQUEST << 4u8)?
+    w.write_u8(mut out, service_choice)?
+}
+
+/// Write a complete 3-byte `SimpleAck` APDU (type `2`).
+pub fn SliceBacnetWriter.write_apdu_simple_ack(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    invoke_id: u8,
+    service_choice: u8,
+) fails { BacnetError } {
+    w.write_u8(mut out, PDU_SIMPLE_ACK << 4u8)?
+    w.write_u8(mut out, invoke_id)?
+    w.write_u8(mut out, service_choice)?
+}
+
+/// Write a `ComplexAck` APDU header (type `3`).
+pub fn SliceBacnetWriter.write_apdu_complex_ack_header(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    flags: ComplexAckFlags,
+    invoke_id: u8,
+    sequence_number: Option<u8>,
+    proposed_window_size: Option<u8>,
+    service_choice: u8,
+) fails { BacnetError } {
+    let pdu0: u8 = (PDU_COMPLEX_ACK << 4u8)
+    if flags.segmented { pdu0 = pdu0 | 0x08u8 }
+    if flags.more_follows { pdu0 = pdu0 | 0x04u8 }
+    w.write_u8(mut out, pdu0)?
+    w.write_u8(mut out, invoke_id)?
+    if flags.segmented {
+        w.write_u8(mut out, sequence_number ?? 0u8)?
+        w.write_u8(mut out, proposed_window_size ?? 1u8)?
+    }
+    w.write_u8(mut out, service_choice)?
+}
+
+/// Write a complete 4-byte `SegmentAck` APDU (type `4`).
+pub fn SliceBacnetWriter.write_apdu_segment_ack(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    flags: SegmentAckFlags,
+    invoke_id: u8,
+    sequence_number: u8,
+    window_size: u8,
+) fails { BacnetError } {
+    let pdu0: u8 = (PDU_SEGMENT_ACK << 4u8)
+    if flags.negative { pdu0 = pdu0 | 0x02u8 }
+    if flags.server { pdu0 = pdu0 | 0x01u8 }
+    w.write_u8(mut out, pdu0)?
+    w.write_u8(mut out, invoke_id)?
+    w.write_u8(mut out, sequence_number)?
+    w.write_u8(mut out, window_size)?
+}
+
+/// Write a complete `Error` APDU (type `5`) with application-tagged Enumerated class & code.
+pub fn SliceBacnetWriter.write_apdu_error(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    invoke_id: u8,
+    service_choice: u8,
+    error_class: u32,
+    error_code: u32,
+) fails { BacnetError } {
+    w.write_u8(mut out, PDU_ERROR << 4u8)?
+    w.write_u8(mut out, invoke_id)?
+    w.write_u8(mut out, service_choice)?
+    w.write_enumerated(mut out, error_class)?
+    w.write_enumerated(mut out, error_code)?
+}
+
+/// Write a complete 3-byte `Reject` APDU (type `6`).
+pub fn SliceBacnetWriter.write_apdu_reject(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    invoke_id: u8,
+    reject_reason: u8,
+) fails { BacnetError } {
+    w.write_u8(mut out, PDU_REJECT << 4u8)?
+    w.write_u8(mut out, invoke_id)?
+    w.write_u8(mut out, reject_reason)?
+}
+
+/// Write a complete 3-byte `Abort` APDU (type `7`).
+pub fn SliceBacnetWriter.write_apdu_abort(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    server: bool,
+    invoke_id: u8,
+    abort_reason: u8,
+) fails { BacnetError } {
+    let pdu0: u8 = (PDU_ABORT << 4u8) | (if server { 0x01u8 } else { 0x00u8 })
+    w.write_u8(mut out, pdu0)?
+    w.write_u8(mut out, invoke_id)?
+    w.write_u8(mut out, abort_reason)?
+}
+
+// --- ASN.1 Tag & All 13 Application / Context Primitives (`SliceBacnetWriter`) ---
+
+/// Write any BACnet tag header (Clause 20.2.1) with extended tag numbers and extended lengths.
+pub fn SliceBacnetWriter.write_tag(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    tag: BacnetTag,
+) fails { BacnetError } {
+    if tag.number > MAX_TAG_NUMBER {
+        fail .TagNumberOutOfRange { number: tag.number }
+    }
+    let class_bit: u8 = match tag.class {
+        .Application => 0x00u8,
+        .Context => 0x08u8,
+    }
+    let ext_num: bool = tag.number > 14u32
+    let nibble: u8 = if ext_num { 0x0Fu8 } else { tag.number.to_u8() }
+    let lvt: u8 = match tag.kind {
+        .Opening => 6u8,
+        .Closing => 7u8,
+        .Primitive { length } => if length <= 4u32 { length.to_u8() } else { 5u8 },
+    }
+    w.write_u8(mut out, (nibble << 4u8) | class_bit | lvt)?
+    if ext_num {
+        w.write_u8(mut out, tag.number.to_u8())?
+    }
+    if tag.kind is .Primitive { length } {
+        if length > 4u32 {
+            if length <= 253u32 {
+                w.write_u8(mut out, length.to_u8())?
+            } else if length <= 65535u32 {
+                w.write_u8(mut out, 254u8)?
+                w.write_u16_be(mut out, length.to_u16())?
+            } else {
+                w.write_u8(mut out, 255u8)?
+                w.write_u32_be(mut out, length)?
+            }
+        }
+    }
+}
+
+/// Write a context-specific opening tag `[tag_number]`.
+pub fn SliceBacnetWriter.write_opening_tag(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    tag_number: u32,
+) fails { BacnetError } {
+    let t: BacnetTag = BacnetTag.opening(tag_number)?
+    w.write_tag(mut out, t)?
+}
+
+/// Write a context-specific closing tag `[/tag_number]`.
+pub fn SliceBacnetWriter.write_closing_tag(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    tag_number: u32,
+) fails { BacnetError } {
+    let t: BacnetTag = BacnetTag.closing(tag_number)?
+    w.write_tag(mut out, t)?
+}
+
+/// Write an application-tagged `Null` (`0x00`).
+pub fn SliceBacnetWriter.write_null(mut w: SliceBacnetWriter, mut out: [u8]) fails { BacnetError } {
+    w.write_u8(mut out, 0x00u8)?
+}
+
+/// Write an application-tagged `Boolean` (`0x10` or `0x11`).
+pub fn SliceBacnetWriter.write_boolean(mut w: SliceBacnetWriter, mut out: [u8], value: bool) fails { BacnetError } {
+    w.write_u8(mut out, if value { 0x11u8 } else { 0x10u8 })?
+}
+
+/// Write an application-tagged `Unsigned` (`u64`) using minimal big-endian octets.
+pub fn SliceBacnetWriter.write_unsigned64(mut w: SliceBacnetWriter, mut out: [u8], value: u64) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_unsigned_be(value)
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_UNSIGNED, n.to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_bytes(mut out, all[start..8u64])?
+}
+
+/// Write an application-tagged `Unsigned` (`u32`).
+pub fn SliceBacnetWriter.write_unsigned(mut w: SliceBacnetWriter, mut out: [u8], value: u32) fails { BacnetError } {
+    w.write_unsigned64(mut out, value.to_u64())?
+}
+
+/// Write an application-tagged `Signed` (`i64`) using minimal big-endian two's-complement octets.
+pub fn SliceBacnetWriter.write_signed64(mut w: SliceBacnetWriter, mut out: [u8], value: i64) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_signed_be(value)
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_SIGNED, n.to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_bytes(mut out, all[start..8u64])?
+}
+
+/// Write an application-tagged `Signed` (`i32`).
+pub fn SliceBacnetWriter.write_signed(mut w: SliceBacnetWriter, mut out: [u8], value: i32) fails { BacnetError } {
+    w.write_signed64(mut out, value.to_i64())?
+}
+
+/// Write an application-tagged `Real` from raw IEEE 754 `u32` bits.
+pub fn SliceBacnetWriter.write_real_bits(mut w: SliceBacnetWriter, mut out: [u8], bits: u32) fails { BacnetError } {
+    w.write_u8(mut out, 0x44u8)?
+    w.write_u32_be(mut out, bits)?
+}
+
+/// Write an application-tagged `Real` (`f32`).
+pub fn SliceBacnetWriter.write_real(mut w: SliceBacnetWriter, mut out: [u8], value: f32) fails { BacnetError } {
+    w.write_real_bits(mut out, std.f32.to_bits(value))?
+}
+
+/// Write an application-tagged `Double` from raw IEEE 754 `u64` bits.
+pub fn SliceBacnetWriter.write_double_bits(mut w: SliceBacnetWriter, mut out: [u8], bits: u64) fails { BacnetError } {
+    w.write_u8(mut out, 0x55u8)?
+    w.write_u8(mut out, 0x08u8)?
+    w.write_u64_be(mut out, bits)?
+}
+
+/// Write an application-tagged `Double` (`f64`).
+pub fn SliceBacnetWriter.write_double(mut w: SliceBacnetWriter, mut out: [u8], value: f64) fails { BacnetError } {
+    w.write_double_bits(mut out, std.f64.to_bits(value))?
+}
+
+/// Write an application-tagged `OctetString`.
+pub fn SliceBacnetWriter.write_octet_string(mut w: SliceBacnetWriter, mut out: [u8], bytes: [u8]) fails { BacnetError } {
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_OCTET_STRING, bytes.len().to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_bytes(mut out, bytes)?
+}
+
+/// Write an application-tagged UTF-8 `CharacterString` (`0` alloc).
+pub fn SliceBacnetWriter.write_character_string_utf8(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    s: str,
+) fails { BacnetError } {
+    let clen: u64 = 1u64 + s.len()
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_CHARACTER_STRING, clen.to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_u8(mut out, CHARSET_UTF8)?
+    w.write_str_bytes(mut out, s)?
+}
+
+/// Write an application-tagged `CharacterString` in its original `CharacterSet` (`0` alloc).
+pub fn SliceBacnetWriter.write_character_string(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    cs: CharStringView,
+) fails { BacnetError } {
+    let clen: u64 = cs.charset.header_len() + cs.data.len()
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_CHARACTER_STRING, clen.to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_u8(mut out, cs.charset.octet())?
+    if cs.charset is .Dbcs { code_page } {
+        w.write_u16_be(mut out, code_page)?
+    }
+    w.write_bytes(mut out, cs.data)?
+}
+
+/// Write an application-tagged `BitString` (`0` alloc).
+pub fn SliceBacnetWriter.write_bit_string(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    bs: BitStringView,
+) fails { BacnetError } {
+    if bs.unused_bits > 7u8 || (bs.octets.is_empty() && bs.unused_bits != 0u8) {
+        fail .InvalidBitStringUnused { unused_bits: bs.unused_bits }
+    }
+    let clen: u64 = 1u64 + bs.octets.len()
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_BIT_STRING, clen.to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_u8(mut out, bs.unused_bits)?
+    w.write_bytes(mut out, bs.octets)?
+}
+
+/// Write an application-tagged `Enumerated` (`u32`) using minimal big-endian octets.
+pub fn SliceBacnetWriter.write_enumerated(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    value: u32,
+) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_unsigned_be(value.to_u64())
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_ENUMERATED, n.to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_bytes(mut out, all[start..8u64])?
+}
+
+/// Write an application-tagged `Date` (`0xA4` + 4 octets).
+pub fn SliceBacnetWriter.write_date(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    date: BacnetDate,
+) fails { BacnetError } {
+    let yo: u8 = date.year_octet()?
+    w.write_u8(mut out, 0xA4u8)?
+    w.write_u8(mut out, yo)?
+    w.write_u8(mut out, date.month)?
+    w.write_u8(mut out, date.day)?
+    w.write_u8(mut out, date.weekday)?
+}
+
+/// Write an application-tagged `Time` (`0xB4` + 4 octets).
+pub fn SliceBacnetWriter.write_time(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    time: BacnetTime,
+) fails { BacnetError } {
+    w.write_u8(mut out, 0xB4u8)?
+    w.write_u8(mut out, time.hour)?
+    w.write_u8(mut out, time.minute)?
+    w.write_u8(mut out, time.second)?
+    w.write_u8(mut out, time.hundredths)?
+}
+
+/// Write an application-tagged `ObjectIdentifier` (`0xC4` + 4 packed octets).
+pub fn SliceBacnetWriter.write_object_identifier(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    id: ObjectIdentifier,
+) fails { BacnetError } {
+    let packed: u32 = id.to_u32()?
+    w.write_u8(mut out, 0xC4u8)?
+    w.write_u32_be(mut out, packed)?
+}
+
+/// Write any `BacnetValueView` in canonical Application-tagged wire format (`0` alloc).
+pub fn SliceBacnetWriter.write_value_view(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    val: BacnetValueView,
+) fails { BacnetError } {
+    match val {
+        .Null => w.write_null(mut out)?,
+        .Boolean { value } => w.write_boolean(mut out, value)?,
+        .Unsigned { value } => w.write_unsigned64(mut out, value)?,
+        .Signed { value } => w.write_signed64(mut out, value)?,
+        .Real { bits } => w.write_real_bits(mut out, bits)?,
+        .Double { bits } => w.write_double_bits(mut out, bits)?,
+        .OctetString { bytes } => w.write_octet_string(mut out, bytes)?,
+        .CharacterString { value } => w.write_character_string(mut out, value)?,
+        .BitString { value } => w.write_bit_string(mut out, value)?,
+        .Enumerated { value } => w.write_enumerated(mut out, value)?,
+        .Date { value } => w.write_date(mut out, value)?,
+        .Time { value } => w.write_time(mut out, value)?,
+        .ObjectIdentifier { value } => w.write_object_identifier(mut out, value)?,
+        .Reserved { bytes, .. } => w.write_bytes(mut out, bytes)?,
+    }
+}
+
+// --- Context-Tagged Primitives (`SliceBacnetWriter`) ---
+
+/// Write a context-tagged `Unsigned` (`u32`) value.
+pub fn SliceBacnetWriter.write_context_unsigned(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    tag_number: u32,
+    value: u32,
+) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_unsigned_be(value.to_u64())
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Context, tag_number, n.to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_bytes(mut out, all[start..8u64])?
+}
+
+/// Write a context-tagged `Signed` (`i32`) value.
+pub fn SliceBacnetWriter.write_context_signed(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    tag_number: u32,
+    value: i32,
+) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_signed_be(value.to_i64())
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Context, tag_number, n.to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_bytes(mut out, all[start..8u64])?
+}
+
+/// Write a context-tagged `Enumerated` (`u32`) value.
+pub fn SliceBacnetWriter.write_context_enumerated(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    tag_number: u32,
+    value: u32,
+) fails { BacnetError } {
+    w.write_context_unsigned(mut out, tag_number, value)?
+}
+
+/// Write a context-tagged `Boolean` (1 content octet `0x00` or `0x01`).
+pub fn SliceBacnetWriter.write_context_boolean(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    tag_number: u32,
+    value: bool,
+) fails { BacnetError } {
+    let t: BacnetTag = BacnetTag.primitive(.Context, tag_number, 1u32)?
+    w.write_tag(mut out, t)?
+    w.write_u8(mut out, if value { 1u8 } else { 0u8 })?
+}
+
+/// Write a context-tagged `ObjectIdentifier` (4 octets).
+pub fn SliceBacnetWriter.write_context_object_id(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    tag_number: u32,
+    id: ObjectIdentifier,
+) fails { BacnetError } {
+    let packed: u32 = id.to_u32()?
+    let t: BacnetTag = BacnetTag.primitive(.Context, tag_number, 4u32)?
+    w.write_tag(mut out, t)?
+    w.write_u32_be(mut out, packed)?
+}
+
+/// Write a context-tagged `OctetString`.
+pub fn SliceBacnetWriter.write_context_octet_string(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    tag_number: u32,
+    bytes: [u8],
+) fails { BacnetError } {
+    let t: BacnetTag = BacnetTag.primitive(.Context, tag_number, bytes.len().to_u32())?
+    w.write_tag(mut out, t)?
+    w.write_bytes(mut out, bytes)?
+}
+
+// --- High-Level Service Builders (`SliceBacnetWriter`) ---
+
+/// Write a `Who-Is` service payload (`0` alloc).
+pub fn SliceBacnetWriter.write_who_is(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    low_limit: Option<u32>,
+    high_limit: Option<u32>,
+) fails { BacnetError } {
+    if low_limit is .Some(lo) {
+        if high_limit is .Some(hi) {
+            w.write_context_unsigned(mut out, 0u32, lo)?
+            w.write_context_unsigned(mut out, 1u32, hi)?
+        }
+    }
+}
+
+/// Write an `I-Am` service payload (`0` alloc).
+pub fn SliceBacnetWriter.write_i_am(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    device_id: ObjectIdentifier,
+    max_apdu_length: u32,
+    segmentation: Segmentation,
+    vendor_id: u16,
+) fails { BacnetError } {
+    w.write_object_identifier(mut out, device_id)?
+    w.write_unsigned(mut out, max_apdu_length)?
+    w.write_enumerated(mut out, segmentation.to_u32())?
+    w.write_unsigned(mut out, vendor_id.to_u32())?
+}
+
+/// Write a `ReadProperty-Request` service payload (`0` alloc).
+pub fn SliceBacnetWriter.write_read_property_req(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    object_id: ObjectIdentifier,
+    property_id: u32,
+    array_index: Option<u32>,
+) fails { BacnetError } {
+    w.write_context_object_id(mut out, 0u32, object_id)?
+    w.write_context_enumerated(mut out, 1u32, property_id)?
+    if array_index is .Some(idx) {
+        w.write_context_unsigned(mut out, 2u32, idx)?
+    }
+}
+
+/// Write a `ReadProperty-ACK` payload carrying a single `BacnetValueView` (`0` alloc).
+pub fn SliceBacnetWriter.write_read_property_ack_single(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    object_id: ObjectIdentifier,
+    property_id: u32,
+    array_index: Option<u32>,
+    val: BacnetValueView,
+) fails { BacnetError } {
+    w.write_context_object_id(mut out, 0u32, object_id)?
+    w.write_context_enumerated(mut out, 1u32, property_id)?
+    if array_index is .Some(idx) {
+        w.write_context_unsigned(mut out, 2u32, idx)?
+    }
+    w.write_opening_tag(mut out, 3u32)?
+    w.write_value_view(mut out, val)?
+    w.write_closing_tag(mut out, 3u32)?
+}
+
+/// Write a `WriteProperty-Request` payload carrying a single `BacnetValueView` (`0` alloc).
+pub fn SliceBacnetWriter.write_write_property_req_single(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    object_id: ObjectIdentifier,
+    property_id: u32,
+    array_index: Option<u32>,
+    val: BacnetValueView,
+    priority: Option<u8>,
+) fails { BacnetError } {
+    w.write_context_object_id(mut out, 0u32, object_id)?
+    w.write_context_enumerated(mut out, 1u32, property_id)?
+    if array_index is .Some(idx) {
+        w.write_context_unsigned(mut out, 2u32, idx)?
+    }
+    w.write_opening_tag(mut out, 3u32)?
+    w.write_value_view(mut out, val)?
+    w.write_closing_tag(mut out, 3u32)?
+    if priority is .Some(prio) {
+        w.write_context_unsigned(mut out, 4u32, prio.to_u32())?
+    }
+}
+
+/// Write a `SubscribeCOV-Request` service payload (`0` alloc).
+pub fn SliceBacnetWriter.write_subscribe_cov_req(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    subscriber_process_id: u32,
+    monitored_object_id: ObjectIdentifier,
+    issue_confirmed: Option<bool>,
+    lifetime: Option<u32>,
+) fails { BacnetError } {
+    w.write_context_unsigned(mut out, 0u32, subscriber_process_id)?
+    w.write_context_object_id(mut out, 1u32, monitored_object_id)?
+    if issue_confirmed is .Some(b) {
+        w.write_context_boolean(mut out, 2u32, b)?
+    }
+    if lifetime is .Some(lt) {
+        w.write_context_unsigned(mut out, 3u32, lt)?
+    }
+}
+
+/// Write a `TimeSynchronization` / `UTCTimeSynchronization` service payload (`0` alloc).
+pub fn SliceBacnetWriter.write_time_sync(
+    mut w: SliceBacnetWriter,
+    mut out: [u8],
+    date: BacnetDate,
+    time: BacnetTime,
+) fails { BacnetError } {
+    w.write_date(mut out, date)?
+    w.write_time(mut out, time)?
+}
+
+// ---------------------------------------------------------------------------
+// Growable `BacnetWriter` (`std.bytes.Bytes`)
+// ---------------------------------------------------------------------------
+
+/// Growable canonical BACnet wire writer backed by `std.bytes.Bytes`.
+pub struct BacnetWriter {
+    pub buf: std.bytes.Bytes
+}
+
+/// Create an empty `BacnetWriter`.
+pub fn BacnetWriter.new() -> BacnetWriter {
+    BacnetWriter { buf: std.bytes.Bytes.new() }
+}
+
+/// Create a `BacnetWriter` pre-allocated with `capacity` bytes.
+pub fn BacnetWriter.with_capacity(capacity: u64) -> BacnetWriter {
+    BacnetWriter { buf: std.bytes.Bytes.with_capacity(capacity) }
+}
+
+/// Return current written length in bytes.
+@inline(always)
+pub fn BacnetWriter.len(w: BacnetWriter) -> u64 {
+    w.buf.len()
+}
+
+/// Borrow the written bytes as a slice.
+@inline(always)
+pub fn BacnetWriter.view_of(w: BacnetWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consume the writer and return its owned `Vec<u8>`.
+pub fn BacnetWriter.into_vec(move w: BacnetWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+/// Begin a BVLC frame and return its start offset mark for `end_bvlc`.
+pub fn BacnetWriter.begin_bvlc(mut w: BacnetWriter, func: BvlcFunction) -> u64 {
+    let mark: u64 = w.buf.len()
+    w.buf.push_byte(BVLC_TYPE_BACNET_IP)
+    w.buf.push_byte(func.to_u8())
+    w.buf.push_u16_be(4u16)
+    mark
+}
+
+/// Begin a `Forwarded-NPDU` BVLC frame + 6-byte originating address, returning start mark.
+pub fn BacnetWriter.begin_bvlc_forwarded(mut w: BacnetWriter, origin: BvlcOriginAddr) -> u64 {
+    let mark: u64 = w.begin_bvlc(.ForwardedNpdu)
+    w.buf.push_bytes(origin.ip)
+    w.buf.push_u16_be(origin.port)
+    mark
+}
+
+/// Backpatch the 16-bit Big-Endian BVLC frame length at `mark`.
+pub fn BacnetWriter.end_bvlc(mut w: BacnetWriter, mark: u64) fails { BacnetError } {
+    if w.buf.len() < mark + BVLC_HEADER_LEN {
+        fail .ValueOutOfRange
+    }
+    let flen: u64 = w.buf.len() - mark
+    if flen > 65535u64 {
+        fail .ValueOutOfRange
+    }
+    w.buf.put_u16_be(mark + 2u64, flen.to_u16())
+}
+
+/// Write a complete 6-byte `BVLC-Result` frame.
+pub fn BacnetWriter.write_bvlc_result(mut w: BacnetWriter, code: u16) fails { BacnetError } {
+    let mark: u64 = w.begin_bvlc(.Result)
+    w.buf.push_u16_be(code)
+    w.end_bvlc(mark)?
+}
+
+/// Write a complete 6-byte `Register-Foreign-Device` frame.
+pub fn BacnetWriter.write_bvlc_register_foreign_device(mut w: BacnetWriter, ttl_seconds: u16) fails { BacnetError } {
+    let mark: u64 = w.begin_bvlc(.RegisterForeignDevice)
+    w.buf.push_u16_be(ttl_seconds)
+    w.end_bvlc(mark)?
+}
+
+/// Write an NPDU header with optional destination/source network addresses and hop count.
+pub fn BacnetWriter.write_npdu(
+    mut w: BacnetWriter,
+    control: NpduControl,
+    dest: Option<NetworkAddrView>,
+    src: Option<NetworkAddrView>,
+    hop_count: Option<u8>,
+) fails { BacnetError } {
+    let has_dest: bool = dest.is_some()
+    let has_src: bool = src.is_some()
+    let ctrl_raw: u8 = control.raw & (0xFFu8 ^ NPDU_CTRL_DEST_SPEC ^ NPDU_CTRL_SRC_SPEC ^ NPDU_CTRL_RESERVED_MASK)
+    if has_dest { ctrl_raw = ctrl_raw | NPDU_CTRL_DEST_SPEC }
+    if has_src { ctrl_raw = ctrl_raw | NPDU_CTRL_SRC_SPEC }
+    w.buf.push_byte(NPDU_VERSION)
+    w.buf.push_byte(ctrl_raw)
+    if dest is .Some(d) {
+        if d.addr.len() > 255u64 {
+            fail .ValueOutOfRange
+        }
+        w.buf.push_u16_be(d.net)
+        w.buf.push_byte(d.addr.len().to_u8())
+        w.buf.push_bytes(d.addr)
+    }
+    if src is .Some(s) {
+        if s.net == NETWORK_LOCAL || s.net == NETWORK_BROADCAST || s.addr.is_empty() || s.addr.len() > 255u64 {
+            fail .InvalidNpduAddress { reason: 1u8 }
+        }
+        w.buf.push_u16_be(s.net)
+        w.buf.push_byte(s.addr.len().to_u8())
+        w.buf.push_bytes(s.addr)
+    }
+    if has_dest {
+        w.buf.push_byte(hop_count ?? DEFAULT_HOP_COUNT)
+    }
+}
+
+/// Write a 2-byte local NPDU header.
+pub fn BacnetWriter.write_npdu_local(mut w: BacnetWriter, expecting_reply: bool, priority: u8) fails { BacnetError } {
+    w.write_npdu(NpduControl.local(expecting_reply, priority), .None, .None, .None)?
+}
+
+/// Write a 6-byte global broadcast NPDU header (`DNET = 0xFFFF`, `DLEN = 0`).
+pub fn BacnetWriter.write_npdu_global_broadcast(mut w: BacnetWriter, hop_count: u8) fails { BacnetError } {
+    let empty: [u8; 0] = []
+    let dest: NetworkAddrView = NetworkAddrView { net: NETWORK_BROADCAST, addr: empty }
+    w.write_npdu(NpduControl.new(NPDU_PRIORITY_NORMAL), .Some(dest), .None, .Some(hop_count))?
+}
+
+/// Write a Network Layer Message payload.
+pub fn BacnetWriter.write_network_message(
+    mut w: BacnetWriter,
+    msg_type: NetworkMessageType,
+    vendor_id: Option<u16>,
+    payload: [u8],
+) fails { BacnetError } {
+    w.buf.push_byte(msg_type.to_u8())
+    if msg_type is .Proprietary { .. } {
+        let vid: u16 = vendor_id ?? { fail .InvalidNetworkMessageType { msg_type: msg_type.to_u8() } }
+        w.buf.push_u16_be(vid)
+    }
+    w.buf.push_bytes(payload)
+}
+
+/// Write a `ConfirmedRequest` APDU header.
+pub fn BacnetWriter.write_apdu_confirmed_request_header(
+    mut w: BacnetWriter,
+    flags: ConfirmedReqFlags,
+    max_segments: MaxSegments,
+    max_response_size: MaxApduSize,
+    invoke_id: u8,
+    sequence_number: Option<u8>,
+    proposed_window_size: Option<u8>,
+    service_choice: u8,
+) {
+    let pdu0: u8 = (PDU_CONFIRMED_REQUEST << 4u8)
+    if flags.segmented { pdu0 = pdu0 | 0x08u8 }
+    if flags.more_follows { pdu0 = pdu0 | 0x04u8 }
+    if flags.segmented_response_accepted { pdu0 = pdu0 | 0x02u8 }
+    let max_info: u8 = (max_segments.to_u8() << 4u8) | (max_response_size.to_u8() & 0x0Fu8)
+    w.buf.push_byte(pdu0)
+    w.buf.push_byte(max_info)
+    w.buf.push_byte(invoke_id)
+    if flags.segmented {
+        w.buf.push_byte(sequence_number ?? 0u8)
+        w.buf.push_byte(proposed_window_size ?? 1u8)
+    }
+    w.buf.push_byte(service_choice)
+}
+
+/// Write an `UnconfirmedRequest` APDU header.
+pub fn BacnetWriter.write_apdu_unconfirmed_request_header(mut w: BacnetWriter, service_choice: u8) {
+    w.buf.push_byte(PDU_UNCONFIRMED_REQUEST << 4u8)
+    w.buf.push_byte(service_choice)
+}
+
+/// Write a 3-byte `SimpleAck` APDU.
+pub fn BacnetWriter.write_apdu_simple_ack(mut w: BacnetWriter, invoke_id: u8, service_choice: u8) {
+    w.buf.push_byte(PDU_SIMPLE_ACK << 4u8)
+    w.buf.push_byte(invoke_id)
+    w.buf.push_byte(service_choice)
+}
+
+/// Write a `ComplexAck` APDU header.
+pub fn BacnetWriter.write_apdu_complex_ack_header(
+    mut w: BacnetWriter,
+    flags: ComplexAckFlags,
+    invoke_id: u8,
+    sequence_number: Option<u8>,
+    proposed_window_size: Option<u8>,
+    service_choice: u8,
+) {
+    let pdu0: u8 = (PDU_COMPLEX_ACK << 4u8)
+    if flags.segmented { pdu0 = pdu0 | 0x08u8 }
+    if flags.more_follows { pdu0 = pdu0 | 0x04u8 }
+    w.buf.push_byte(pdu0)
+    w.buf.push_byte(invoke_id)
+    if flags.segmented {
+        w.buf.push_byte(sequence_number ?? 0u8)
+        w.buf.push_byte(proposed_window_size ?? 1u8)
+    }
+    w.buf.push_byte(service_choice)
+}
+
+/// Write a 4-byte `SegmentAck` APDU.
+pub fn BacnetWriter.write_apdu_segment_ack(
+    mut w: BacnetWriter,
+    flags: SegmentAckFlags,
+    invoke_id: u8,
+    sequence_number: u8,
+    window_size: u8,
+) {
+    let pdu0: u8 = (PDU_SEGMENT_ACK << 4u8)
+    if flags.negative { pdu0 = pdu0 | 0x02u8 }
+    if flags.server { pdu0 = pdu0 | 0x01u8 }
+    w.buf.push_byte(pdu0)
+    w.buf.push_byte(invoke_id)
+    w.buf.push_byte(sequence_number)
+    w.buf.push_byte(window_size)
+}
+
+/// Write an `Error` APDU with application-tagged Enumerated `error_class` and `error_code`.
+pub fn BacnetWriter.write_apdu_error(
+    mut w: BacnetWriter,
+    invoke_id: u8,
+    service_choice: u8,
+    error_class: u32,
+    error_code: u32,
+) fails { BacnetError } {
+    w.buf.push_byte(PDU_ERROR << 4u8)
+    w.buf.push_byte(invoke_id)
+    w.buf.push_byte(service_choice)
+    w.write_enumerated(error_class)?
+    w.write_enumerated(error_code)?
+}
+
+/// Write a 3-byte `Reject` APDU.
+pub fn BacnetWriter.write_apdu_reject(mut w: BacnetWriter, invoke_id: u8, reject_reason: u8) {
+    w.buf.push_byte(PDU_REJECT << 4u8)
+    w.buf.push_byte(invoke_id)
+    w.buf.push_byte(reject_reason)
+}
+
+/// Write a 3-byte `Abort` APDU.
+pub fn BacnetWriter.write_apdu_abort(mut w: BacnetWriter, server: bool, invoke_id: u8, abort_reason: u8) {
+    let pdu0: u8 = (PDU_ABORT << 4u8) | (if server { 0x01u8 } else { 0x00u8 })
+    w.buf.push_byte(pdu0)
+    w.buf.push_byte(invoke_id)
+    w.buf.push_byte(abort_reason)
+}
+
+/// Write any BACnet tag header onto `BacnetWriter`.
+pub fn BacnetWriter.write_tag(mut w: BacnetWriter, tag: BacnetTag) fails { BacnetError } {
+    if tag.number > MAX_TAG_NUMBER {
+        fail .TagNumberOutOfRange { number: tag.number }
+    }
+    let class_bit: u8 = match tag.class {
+        .Application => 0x00u8,
+        .Context => 0x08u8,
+    }
+    let ext_num: bool = tag.number > 14u32
+    let nibble: u8 = if ext_num { 0x0Fu8 } else { tag.number.to_u8() }
+    let lvt: u8 = match tag.kind {
+        .Opening => 6u8,
+        .Closing => 7u8,
+        .Primitive { length } => if length <= 4u32 { length.to_u8() } else { 5u8 },
+    }
+    w.buf.push_byte((nibble << 4u8) | class_bit | lvt)
+    if ext_num {
+        w.buf.push_byte(tag.number.to_u8())
+    }
+    if tag.kind is .Primitive { length } {
+        if length > 4u32 {
+            if length <= 253u32 {
+                w.buf.push_byte(length.to_u8())
+            } else if length <= 65535u32 {
+                w.buf.push_byte(254u8)
+                w.buf.push_u16_be(length.to_u16())
+            } else {
+                w.buf.push_byte(255u8)
+                w.buf.push_u32_be(length)
+            }
+        }
+    }
+}
+
+/// Write a context opening tag `[tag_number]`.
+pub fn BacnetWriter.write_opening_tag(mut w: BacnetWriter, tag_number: u32) fails { BacnetError } {
+    let t: BacnetTag = BacnetTag.opening(tag_number)?
+    w.write_tag(t)?
+}
+
+/// Write a context closing tag `[/tag_number]`.
+pub fn BacnetWriter.write_closing_tag(mut w: BacnetWriter, tag_number: u32) fails { BacnetError } {
+    let t: BacnetTag = BacnetTag.closing(tag_number)?
+    w.write_tag(t)?
+}
+
+/// Write an application-tagged `Null`.
+pub fn BacnetWriter.write_null(mut w: BacnetWriter) {
+    w.buf.push_byte(0x00u8)
+}
+
+/// Write an application-tagged `Boolean`.
+pub fn BacnetWriter.write_boolean(mut w: BacnetWriter, value: bool) {
+    w.buf.push_byte(if value { 0x11u8 } else { 0x10u8 })
+}
+
+/// Write an application-tagged `Unsigned` (`u64`).
+pub fn BacnetWriter.write_unsigned64(mut w: BacnetWriter, value: u64) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_unsigned_be(value)
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_UNSIGNED, n.to_u32())?
+    w.write_tag(t)?
+    w.buf.push_bytes(all[start..8u64])
+}
+
+/// Write an application-tagged `Unsigned` (`u32`).
+pub fn BacnetWriter.write_unsigned(mut w: BacnetWriter, value: u32) fails { BacnetError } {
+    w.write_unsigned64(value.to_u64())?
+}
+
+/// Write an application-tagged `Signed` (`i64`).
+pub fn BacnetWriter.write_signed64(mut w: BacnetWriter, value: i64) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_signed_be(value)
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_SIGNED, n.to_u32())?
+    w.write_tag(t)?
+    w.buf.push_bytes(all[start..8u64])
+}
+
+/// Write an application-tagged `Signed` (`i32`).
+pub fn BacnetWriter.write_signed(mut w: BacnetWriter, value: i32) fails { BacnetError } {
+    w.write_signed64(value.to_i64())?
+}
+
+/// Write an application-tagged `Real` from IEEE 754 bits.
+pub fn BacnetWriter.write_real_bits(mut w: BacnetWriter, bits: u32) {
+    w.buf.push_byte(0x44u8)
+    w.buf.push_u32_be(bits)
+}
+
+/// Write an application-tagged `Real` (`f32`).
+pub fn BacnetWriter.write_real(mut w: BacnetWriter, value: f32) {
+    w.write_real_bits(std.f32.to_bits(value))
+}
+
+/// Write an application-tagged `Double` from IEEE 754 bits.
+pub fn BacnetWriter.write_double_bits(mut w: BacnetWriter, bits: u64) {
+    w.buf.push_byte(0x55u8)
+    w.buf.push_byte(0x08u8)
+    w.buf.push_u64_be(bits)
+}
+
+/// Write an application-tagged `Double` (`f64`).
+pub fn BacnetWriter.write_double(mut w: BacnetWriter, value: f64) {
+    w.write_double_bits(std.f64.to_bits(value))
+}
+
+/// Write an application-tagged `OctetString`.
+pub fn BacnetWriter.write_octet_string(mut w: BacnetWriter, bytes: [u8]) fails { BacnetError } {
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_OCTET_STRING, bytes.len().to_u32())?
+    w.write_tag(t)?
+    w.buf.push_bytes(bytes)
+}
+
+/// Write an application-tagged UTF-8 `CharacterString`.
+pub fn BacnetWriter.write_character_string_utf8(mut w: BacnetWriter, s: str) fails { BacnetError } {
+    let clen: u64 = 1u64 + s.len()
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_CHARACTER_STRING, clen.to_u32())?
+    w.write_tag(t)?
+    w.buf.push_byte(CHARSET_UTF8)
+    w.buf.push_str(s)
+}
+
+/// Write an application-tagged `CharacterString` in its original `CharacterSet`.
+pub fn BacnetWriter.write_character_string(mut w: BacnetWriter, cs: CharStringView) fails { BacnetError } {
+    let clen: u64 = cs.charset.header_len() + cs.data.len()
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_CHARACTER_STRING, clen.to_u32())?
+    w.write_tag(t)?
+    w.buf.push_byte(cs.charset.octet())
+    if cs.charset is .Dbcs { code_page } {
+        w.buf.push_u16_be(code_page)
+    }
+    w.buf.push_bytes(cs.data)
+}
+
+/// Write an application-tagged `BitString`.
+pub fn BacnetWriter.write_bit_string(mut w: BacnetWriter, bs: BitStringView) fails { BacnetError } {
+    if bs.unused_bits > 7u8 || (bs.octets.is_empty() && bs.unused_bits != 0u8) {
+        fail .InvalidBitStringUnused { unused_bits: bs.unused_bits }
+    }
+    let clen: u64 = 1u64 + bs.octets.len()
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_BIT_STRING, clen.to_u32())?
+    w.write_tag(t)?
+    w.buf.push_byte(bs.unused_bits)
+    w.buf.push_bytes(bs.octets)
+}
+
+/// Write an application-tagged `Enumerated` (`u32`).
+pub fn BacnetWriter.write_enumerated(mut w: BacnetWriter, value: u32) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_unsigned_be(value.to_u64())
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_ENUMERATED, n.to_u32())?
+    w.write_tag(t)?
+    w.buf.push_bytes(all[start..8u64])
+}
+
+/// Write an application-tagged `Date`.
+pub fn BacnetWriter.write_date(mut w: BacnetWriter, date: BacnetDate) fails { BacnetError } {
+    let yo: u8 = date.year_octet()?
+    w.buf.push_byte(0xA4u8)
+    w.buf.push_byte(yo)
+    w.buf.push_byte(date.month)
+    w.buf.push_byte(date.day)
+    w.buf.push_byte(date.weekday)
+}
+
+/// Write an application-tagged `Time`.
+pub fn BacnetWriter.write_time(mut w: BacnetWriter, time: BacnetTime) {
+    w.buf.push_byte(0xB4u8)
+    w.buf.push_byte(time.hour)
+    w.buf.push_byte(time.minute)
+    w.buf.push_byte(time.second)
+    w.buf.push_byte(time.hundredths)
+}
+
+/// Write an application-tagged `ObjectIdentifier`.
+pub fn BacnetWriter.write_object_identifier(mut w: BacnetWriter, id: ObjectIdentifier) fails { BacnetError } {
+    let packed: u32 = id.to_u32()?
+    w.buf.push_byte(0xC4u8)
+    w.buf.push_u32_be(packed)
+}
+
+/// Write any `BacnetValueView` in Application-tagged wire format.
+pub fn BacnetWriter.write_value_view(mut w: BacnetWriter, val: BacnetValueView) fails { BacnetError } {
+    match val {
+        .Null => w.write_null(),
+        .Boolean { value } => w.write_boolean(value),
+        .Unsigned { value } => w.write_unsigned64(value)?,
+        .Signed { value } => w.write_signed64(value)?,
+        .Real { bits } => w.write_real_bits(bits),
+        .Double { bits } => w.write_double_bits(bits),
+        .OctetString { bytes } => w.write_octet_string(bytes)?,
+        .CharacterString { value } => w.write_character_string(value)?,
+        .BitString { value } => w.write_bit_string(value)?,
+        .Enumerated { value } => w.write_enumerated(value)?,
+        .Date { value } => w.write_date(value)?,
+        .Time { value } => w.write_time(value),
+        .ObjectIdentifier { value } => w.write_object_identifier(value)?,
+        .Reserved { bytes, .. } => w.buf.push_bytes(bytes),
+    }
+}
+
+/// Write a context-tagged `Unsigned` (`u32`).
+pub fn BacnetWriter.write_context_unsigned(mut w: BacnetWriter, tag_number: u32, value: u32) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_unsigned_be(value.to_u64())
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Context, tag_number, n.to_u32())?
+    w.write_tag(t)?
+    w.buf.push_bytes(all[start..8u64])
+}
+
+/// Write a context-tagged `Signed` (`i32`).
+pub fn BacnetWriter.write_context_signed(mut w: BacnetWriter, tag_number: u32, value: i32) fails { BacnetError } {
+    let (all, start): ([u8; 8], u64) = minimal_signed_be(value.to_i64())
+    let n: u64 = 8u64 - start
+    let t: BacnetTag = BacnetTag.primitive(.Context, tag_number, n.to_u32())?
+    w.write_tag(t)?
+    w.buf.push_bytes(all[start..8u64])
+}
+
+/// Write a context-tagged `Enumerated` (`u32`).
+pub fn BacnetWriter.write_context_enumerated(mut w: BacnetWriter, tag_number: u32, value: u32) fails { BacnetError } {
+    w.write_context_unsigned(tag_number, value)?
+}
+
+/// Write a context-tagged `Boolean`.
+pub fn BacnetWriter.write_context_boolean(mut w: BacnetWriter, tag_number: u32, value: bool) fails { BacnetError } {
+    let t: BacnetTag = BacnetTag.primitive(.Context, tag_number, 1u32)?
+    w.write_tag(t)?
+    w.buf.push_byte(if value { 1u8 } else { 0u8 })
+}
+
+/// Write a context-tagged `ObjectIdentifier`.
+pub fn BacnetWriter.write_context_object_id(
+    mut w: BacnetWriter,
+    tag_number: u32,
+    id: ObjectIdentifier,
+) fails { BacnetError } {
+    let packed: u32 = id.to_u32()?
+    let t: BacnetTag = BacnetTag.primitive(.Context, tag_number, 4u32)?
+    w.write_tag(t)?
+    w.buf.push_u32_be(packed)
+}
+
+/// Write a `Who-Is` service payload.
+pub fn BacnetWriter.write_who_is(mut w: BacnetWriter, low_limit: Option<u32>, high_limit: Option<u32>) fails { BacnetError } {
+    if low_limit is .Some(lo) {
+        if high_limit is .Some(hi) {
+            w.write_context_unsigned(0u32, lo)?
+            w.write_context_unsigned(1u32, hi)?
+        }
+    }
+}
+
+/// Write an `I-Am` service payload.
+pub fn BacnetWriter.write_i_am(
+    mut w: BacnetWriter,
+    device_id: ObjectIdentifier,
+    max_apdu_length: u32,
+    segmentation: Segmentation,
+    vendor_id: u16,
+) fails { BacnetError } {
+    w.write_object_identifier(device_id)?
+    w.write_unsigned(max_apdu_length)?
+    w.write_enumerated(segmentation.to_u32())?
+    w.write_unsigned(vendor_id.to_u32())?
+}
+
+/// Write a `ReadProperty-Request` service payload.
+pub fn BacnetWriter.write_read_property_req(
+    mut w: BacnetWriter,
+    object_id: ObjectIdentifier,
+    property_id: u32,
+    array_index: Option<u32>,
+) fails { BacnetError } {
+    w.write_context_object_id(0u32, object_id)?
+    w.write_context_enumerated(1u32, property_id)?
+    if array_index is .Some(idx) {
+        w.write_context_unsigned(2u32, idx)?
+    }
+}
+
+/// Write a `ReadProperty-ACK` payload carrying a single `BacnetValueView`.
+pub fn BacnetWriter.write_read_property_ack_single(
+    mut w: BacnetWriter,
+    object_id: ObjectIdentifier,
+    property_id: u32,
+    array_index: Option<u32>,
+    val: BacnetValueView,
+) fails { BacnetError } {
+    w.write_context_object_id(0u32, object_id)?
+    w.write_context_enumerated(1u32, property_id)?
+    if array_index is .Some(idx) {
+        w.write_context_unsigned(2u32, idx)?
+    }
+    w.write_opening_tag(3u32)?
+    w.write_value_view(val)?
+    w.write_closing_tag(3u32)?
+}
+
+/// Write a `WriteProperty-Request` payload carrying a single `BacnetValueView`.
+pub fn BacnetWriter.write_write_property_req_single(
+    mut w: BacnetWriter,
+    object_id: ObjectIdentifier,
+    property_id: u32,
+    array_index: Option<u32>,
+    val: BacnetValueView,
+    priority: Option<u8>,
+) fails { BacnetError } {
+    w.write_context_object_id(0u32, object_id)?
+    w.write_context_enumerated(1u32, property_id)?
+    if array_index is .Some(idx) {
+        w.write_context_unsigned(2u32, idx)?
+    }
+    w.write_opening_tag(3u32)?
+    w.write_value_view(val)?
+    w.write_closing_tag(3u32)?
+    if priority is .Some(prio) {
+        w.write_context_unsigned(4u32, prio.to_u32())?
+    }
+}
+
+/// Write a `SubscribeCOV-Request` service payload.
+pub fn BacnetWriter.write_subscribe_cov_req(
+    mut w: BacnetWriter,
+    subscriber_process_id: u32,
+    monitored_object_id: ObjectIdentifier,
+    issue_confirmed: Option<bool>,
+    lifetime: Option<u32>,
+) fails { BacnetError } {
+    w.write_context_unsigned(0u32, subscriber_process_id)?
+    w.write_context_object_id(1u32, monitored_object_id)?
+    if issue_confirmed is .Some(b) {
+        w.write_context_boolean(2u32, b)?
+    }
+    if lifetime is .Some(lt) {
+        w.write_context_unsigned(3u32, lt)?
+    }
+}
+
+/// Write a `TimeSynchronization` / `UTCTimeSynchronization` service payload.
+pub fn BacnetWriter.write_time_sync(mut w: BacnetWriter, date: BacnetDate, time: BacnetTime) fails { BacnetError } {
+    w.write_date(date)?
+    w.write_time(time)
+}

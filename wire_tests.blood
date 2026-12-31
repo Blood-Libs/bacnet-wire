@@ -1,0 +1,1312 @@
+/// Comprehensive ASHRAE 135 BACnet wire protocol unit and integration tests covering
+/// BVLC / BACnet-IP, NPDU, all 8 APDU types, all 13 ASN.1 BACnet datatypes, Context tags,
+/// opening/closing constructed tags, core services, and `SliceBacnetWriter` / `BacnetWriter` parity.
+namespace bacnet_wire
+
+// ---------------------------------------------------------------------------
+// 1. BVLC / BACnet-IP Tests (Annex J)
+// ---------------------------------------------------------------------------
+
+test "bvlc_all_13_functions_and_headers" {
+    let fcodes: [u8; 13] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8,
+        0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8,
+    ]
+    let i: u64 = 0u64
+    while i < 13u64 {
+        let f: BvlcFunction = BvlcFunction.from_u8(fcodes[i])?
+        assert f.to_u8() == fcodes[i]
+        assert !f.name().is_empty()
+        let hdr: BvlcHeader = BvlcHeader.new(f, 16u16)
+        assert hdr.bvlc_type == BVLC_TYPE_BACNET_IP
+        assert hdr.length == 16u16
+        i += 1u64
+    }
+    assert BvlcFunction.OriginalUnicastNpdu.carries_npdu()
+    assert BvlcFunction.OriginalBroadcastNpdu.carries_npdu()
+    assert BvlcFunction.ForwardedNpdu.carries_npdu()
+    assert BvlcFunction.DistributeBroadcastToNetwork.carries_npdu()
+    assert !BvlcFunction.RegisterForeignDevice.carries_npdu()
+    assert !BvlcFunction.Result.carries_npdu()
+
+    // BVLC-Result (0x00)
+    let res_wire: [u8; 6] = [0x81u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x30u8]
+    let res_frame: BvlcFrameView = BvlcFrameView.parse(res_wire)?
+    assert res_frame.payload is .Result { code: 0x0030u16 }
+    assert res_frame.npdu_bytes().is_none()
+
+    // Write-BDT (0x01) + Read-BDT-Ack (0x03) with 1 BDT entry (10 bytes)
+    let bdt_wire: [u8; 14] = [
+        0x81u8, 0x01u8, 0x00u8, 0x0Eu8,
+        192u8, 168u8, 1u8, 10u8, 0xBAu8, 0xC0u8, 255u8, 255u8, 255u8, 0u8,
+    ]
+    let bdt_frame: BvlcFrameView = BvlcFrameView.parse(bdt_wire)?
+    if bdt_frame.payload is .WriteBdt { entries_raw } {
+        let entry: BdtEntry = BdtEntry.parse_at(entries_raw, 0u64)?
+        assert entry.ip == [192u8, 168u8, 1u8, 10u8]
+        assert entry.port == BACNET_IP_PORT
+        assert entry.mask == [255u8, 255u8, 255u8, 0u8]
+    } else {
+        assert false
+    }
+
+    // Read-BDT (0x02) & Read-FDT (0x06)
+    let r_bdt: [u8; 4] = [0x81u8, 0x02u8, 0x00u8, 0x04u8]
+    assert BvlcFrameView.parse(r_bdt)?.payload is .ReadBdt
+    let r_fdt: [u8; 4] = [0x81u8, 0x06u8, 0x00u8, 0x04u8]
+    assert BvlcFrameView.parse(r_fdt)?.payload is .ReadFdt
+
+    // Read-FDT-Ack (0x07) with 1 FDT entry (10 bytes)
+    let fdt_wire: [u8; 14] = [
+        0x81u8, 0x07u8, 0x00u8, 0x0Eu8,
+        10u8, 0u8, 5u8, 22u8, 0xBAu8, 0xC1u8, 0x01u8, 0x2Cu8, 0x00u8, 0xFAu8,
+    ]
+    let fdt_frame: BvlcFrameView = BvlcFrameView.parse(fdt_wire)?
+    if fdt_frame.payload is .ReadFdtAck { entries_raw } {
+        let entry: FdtEntry = FdtEntry.parse_at(entries_raw, 0u64)?
+        assert entry.ip == [10u8, 0u8, 5u8, 22u8]
+        assert entry.port == 47809u16
+        assert entry.ttl == 300u16
+        assert entry.remaining == 250u16
+    } else {
+        assert false
+    }
+
+    // Register-Foreign-Device (0x05)
+    let reg_wire: [u8; 6] = [0x81u8, 0x05u8, 0x00u8, 0x06u8, 0x02u8, 0x58u8]
+    assert BvlcFrameView.parse(reg_wire)?.payload is .RegisterForeignDevice { ttl_seconds: 600u16 }
+
+    // Delete-FDT-Entry (0x08)
+    let del_wire: [u8; 10] = [0x81u8, 0x08u8, 0x00u8, 0x0Au8, 172u8, 16u8, 0u8, 9u8, 0xBAu8, 0xC0u8]
+    let del_f: BvlcFrameView = BvlcFrameView.parse(del_wire)?
+    if del_f.payload is .DeleteFdtEntry { addr } {
+        assert addr.ip == [172u8, 16u8, 0u8, 9u8]
+        assert addr.port == 47808u16
+    } else {
+        assert false
+    }
+
+    // Forwarded-NPDU (0x04)
+    let fwd_wire: [u8; 14] = [
+        0x81u8, 0x04u8, 0x00u8, 0x0Eu8,
+        192u8, 168u8, 2u8, 50u8, 0xBAu8, 0xC0u8,
+        0x01u8, 0x00u8, 0x10u8, 0x08u8,
+    ]
+    let fwd_f: BvlcFrameView = BvlcFrameView.parse(fwd_wire)?
+    if fwd_f.payload is .ForwardedNpdu { origin, npdu } {
+        assert origin.ip == [192u8, 168u8, 2u8, 50u8]
+        assert origin.port == 47808u16
+        assert npdu.len() == 4u64
+    } else {
+        assert false
+    }
+    assert fwd_f.npdu_bytes().is_some()
+
+    // Distribute-Broadcast-To-Network (0x09) & Secure-BVLL (0x0C)
+    let dist_wire: [u8; 8] = [0x81u8, 0x09u8, 0x00u8, 0x08u8, 0x01u8, 0x00u8, 0x10u8, 0x08u8]
+    assert BvlcFrameView.parse(dist_wire)?.npdu_bytes().is_some()
+    let sec_wire: [u8; 7] = [0x81u8, 0x0Cu8, 0x00u8, 0x07u8, 0xDEu8, 0xADu8, 0xBEu8]
+    assert BvlcFrameView.parse(sec_wire)?.payload is .SecureBvll { .. }
+}
+
+test "bvlc_stream_iter_and_rejections" {
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_bvlc_result(BVLC_RESULT_SUCCESS)?
+    w.write_bvlc_register_foreign_device(300u16)?
+    let m: u64 = w.begin_bvlc(.OriginalBroadcastNpdu)
+    w.write_npdu_global_broadcast(255u8)?
+    w.write_apdu_unconfirmed_request_header(UNCONFIRMED_WHO_IS)
+    w.end_bvlc(m)?
+
+    let it: BvlcStreamIter = BvlcStreamIter.new(w.view_of())
+    let count: u64 = 0u64
+    loop {
+        let .Some(_) = it.next()? else { break }
+        count += 1u64
+    }
+    assert count == 3u64
+    assert it.remaining().is_empty()
+
+    // Rejections
+    let bad_type: [u8; 4] = [0x82u8, 0x0Au8, 0x00u8, 0x04u8]
+    assert (try BvlcHeader.parse(bad_type)).is_err()
+    let bad_func: [u8; 4] = [0x81u8, 0x0Du8, 0x00u8, 0x04u8]
+    assert (try BvlcHeader.parse(bad_func)).is_err()
+    let short_len: [u8; 4] = [0x81u8, 0x0Au8, 0x00u8, 0x03u8]
+    assert (try BvlcHeader.parse(short_len)).is_err()
+    let bad_bdt: [u8; 9] = [0x81u8, 0x01u8, 0x00u8, 0x09u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+    assert (try BvlcFrameView.parse(bad_bdt)).is_err()
+    let trailing: [u8; 7] = [0x81u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0xFFu8]
+    assert (try BvlcFrameView.parse(trailing)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. NPDU Network Layer Tests (Clause 6)
+// ---------------------------------------------------------------------------
+
+test "npdu_direct_and_global_broadcast" {
+    let local: [u8; 5] = [0x01u8, 0x04u8, 0x00u8, 0x05u8, 0x01u8]
+    let n1: NpduView = NpduView.parse(local)?
+    assert n1.version == 1u8
+    assert !n1.control.is_network_msg()
+    assert !n1.control.has_dest()
+    assert !n1.control.has_src()
+    assert n1.control.expecting_reply()
+    assert n1.control.priority() == NPDU_PRIORITY_NORMAL
+    assert n1.header_len == 2u64
+    assert n1.payload.len() == 3u64
+    assert n1.apdu_bytes().is_some()
+    assert n1.network_message()?.is_none()
+
+    // Global broadcast (YABE / bacnet-stack standard Who-Is framing)
+    let bcast: [u8; 8] = [0x01u8, 0x20u8, 0xFFu8, 0xFFu8, 0x00u8, 0xFFu8, 0x10u8, 0x08u8]
+    let n2: NpduView = NpduView.parse(bcast)?
+    assert n2.header_len == 6u64
+    assert n2.hop_count == .Some(255u8)
+    let .Some(dest) = n2.destination else { assert false; return }
+    assert dest.is_global_broadcast()
+    assert dest.is_broadcast()
+    assert dest.addr.is_empty()
+    assert n2.payload.len() == 2u64
+}
+
+test "npdu_routed_dnet_snet_hop_count_and_rejections" {
+    let dmac: [u8; 1] = [0x15u8]
+    let smac: [u8; 6] = [10u8, 1u8, 2u8, 3u8, 0xBAu8, 0xC0u8]
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_npdu(
+        NpduControl.local(true, NPDU_PRIORITY_URGENT),
+        .Some(NetworkAddrView { net: 2001u16, addr: dmac }),
+        .Some(NetworkAddrView { net: 100u16, addr: smac }),
+        .Some(128u8),
+    )?
+    w.write_apdu_simple_ack(42u8, CONFIRMED_WRITE_PROPERTY)
+
+    let nv: NpduView = NpduView.parse(w.view_of())?
+    assert nv.control.expecting_reply()
+    assert nv.control.priority() == NPDU_PRIORITY_URGENT
+    assert nv.hop_count == .Some(128u8)
+    let .Some(d) = nv.destination else { assert false; return }
+    assert d.net == 2001u16 && d.addr.len() == 1u64 && d.addr[0u64] == 0x15u8
+    let .Some(s) = nv.source else { assert false; return }
+    assert s.net == 100u16 && s.addr.len() == 6u64 && s.addr[0u64] == 10u8
+    assert !s.is_local() && !s.is_broadcast()
+    assert nv.payload.len() == 3u64
+
+    // Rejections
+    let bad_ver: [u8; 2] = [0x02u8, 0x00u8]
+    assert (try NpduView.parse(bad_ver)).is_err()
+    let bad_res: [u8; 2] = [0x01u8, 0x40u8]
+    assert (try NpduView.parse(bad_res)).is_err()
+    let bad_slen0: [u8; 5] = [0x01u8, 0x08u8, 0x00u8, 0x0Au8, 0x00u8]
+    assert (try NpduView.parse(bad_slen0)).is_err()
+    let bad_snet_bcast: [u8; 6] = [0x01u8, 0x08u8, 0xFFu8, 0xFFu8, 0x01u8, 0x01u8]
+    assert (try NpduView.parse(bad_snet_bcast)).is_err()
+    let missing_hop: [u8; 5] = [0x01u8, 0x20u8, 0xFFu8, 0xFFu8, 0x00u8]
+    assert (try NpduView.parse(missing_hop)).is_err()
+}
+
+test "npdu_network_layer_messages" {
+    let net_list: [u8; 4] = [0x00u8, 0x0Au8, 0x00u8, 0x14u8]
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_npdu(NpduControl.new(NPDU_PRIORITY_NORMAL).with_network_msg(), .None, .None, .None)?
+    w.write_network_message(.IAmRouterToNetwork, .None, net_list)?
+
+    let nv: NpduView = NpduView.parse(w.view_of())?
+    assert nv.control.is_network_msg()
+    assert nv.apdu_bytes().is_none()
+    let .Some(nm) = nv.network_message()? else { assert false; return }
+    assert nm.message_type == .IAmRouterToNetwork
+    assert nm.vendor_id.is_none()
+    assert nm.data.len() == 4u64
+    assert std.bytes.load_u16_be(nm.data, 0u64) == 10u16
+    assert std.bytes.load_u16_be(nm.data, 2u64) == 20u16
+
+    // Proprietary network message (0x80 + 2-byte vendor ID)
+    let prop_payload: [u8; 2] = [0xCAu8, 0xFEu8]
+    let w2: BacnetWriter = BacnetWriter.new()
+    w2.write_npdu(NpduControl.new(NPDU_PRIORITY_NORMAL).with_network_msg(), .None, .None, .None)?
+    w2.write_network_message(.Proprietary { code: 0x85u8 }, .Some(999u16), prop_payload)?
+    let nv2: NpduView = NpduView.parse(w2.view_of())?
+    let .Some(nm2) = nv2.network_message()? else { assert false; return }
+    assert nm2.message_type == .Proprietary { code: 0x85u8 }
+    assert nm2.vendor_id == .Some(999u16)
+    assert nm2.data.len() == 2u64
+
+    // Reserved network message type 0x10 rejected
+    let bad_nm: [u8; 3] = [0x01u8, 0x80u8, 0x10u8]
+    let nv3: NpduView = NpduView.parse(bad_nm)?
+    assert (try nv3.network_message()).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 3. APDU Application Layer Tests (All 8 PDU Types, Clause 20.1)
+// ---------------------------------------------------------------------------
+
+test "apdu_confirmed_request_unsegmented_and_segmented" {
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_apdu_confirmed_request_header(
+        ConfirmedReqFlags.unsegmented(true),
+        .Sixteen,
+        .Up1476,
+        7u8,
+        .None,
+        .None,
+        CONFIRMED_READ_PROPERTY,
+    )
+    w.write_read_property_req(ObjectIdentifier.new(OBJ_ANALOG_INPUT, 1u32)?, PROP_PRESENT_VALUE, .None)?
+    let apdu: ApduView = ApduView.parse(w.view_of())?
+    assert apdu.pdu_type() == .ConfirmedRequest
+    if apdu is .ConfirmedRequest {
+        segmented,
+        more_follows,
+        segmented_response_accepted,
+        max_segments,
+        max_response_size,
+        invoke_id,
+        sequence_number,
+        proposed_window_size,
+        service_choice,
+        service_data,
+    } {
+        assert !segmented && !more_follows && segmented_response_accepted
+        assert max_segments == .Sixteen
+        assert max_response_size == .Up1476
+        assert max_response_size.max_octets() == 1476u32
+        assert invoke_id == 7u8
+        assert sequence_number.is_none() && proposed_window_size.is_none()
+        assert service_choice == CONFIRMED_READ_PROPERTY
+        assert !service_data.is_empty()
+    } else {
+        assert false
+    }
+
+    // Segmented ConfirmedRequest
+    let w2: BacnetWriter = BacnetWriter.new()
+    w2.write_apdu_confirmed_request_header(
+        ConfirmedReqFlags { segmented: true, more_follows: true, segmented_response_accepted: true },
+        .SixtyFour,
+        .Up480,
+        99u8,
+        .Some(3u8),
+        .Some(8u8),
+        CONFIRMED_WRITE_PROPERTY,
+    )
+    let apdu2: ApduView = ApduView.parse(w2.view_of())?
+    if apdu2 is .ConfirmedRequest {
+        segmented,
+        more_follows,
+        sequence_number,
+        proposed_window_size,
+        invoke_id,
+        service_choice,
+        ..
+    } {
+        assert segmented && more_follows
+        assert invoke_id == 99u8
+        assert sequence_number == .Some(3u8)
+        assert proposed_window_size == .Some(8u8)
+        assert service_choice == CONFIRMED_WRITE_PROPERTY
+    } else {
+        assert false
+    }
+}
+
+test "apdu_unconfirmed_simple_ack_and_complex_ack" {
+    // Type 1: UnconfirmedRequest
+    let w1: BacnetWriter = BacnetWriter.new()
+    w1.write_apdu_unconfirmed_request_header(UNCONFIRMED_WHO_IS)
+    w1.write_who_is(.Some(100u32), .Some(200u32))?
+    let a1: ApduView = ApduView.parse(w1.view_of())?
+    assert a1.pdu_type() == .UnconfirmedRequest
+    if a1 is .UnconfirmedRequest { service_choice, service_data } {
+        assert service_choice == UNCONFIRMED_WHO_IS
+        let wi: WhoIsView = WhoIsView.parse(service_data)?
+        assert wi.low_limit == .Some(100u32) && wi.high_limit == .Some(200u32)
+    } else {
+        assert false
+    }
+
+    // Type 2: SimpleAck
+    let w2: BacnetWriter = BacnetWriter.new()
+    w2.write_apdu_simple_ack(55u8, CONFIRMED_WRITE_PROPERTY)
+    let a2: ApduView = ApduView.parse(w2.view_of())?
+    assert a2.pdu_type() == .SimpleAck
+    assert a2 is .SimpleAck { invoke_id: 55u8, service_choice: 15u8 }
+
+    // Type 3: ComplexAck (unsegmented + segmented)
+    let w3: BacnetWriter = BacnetWriter.new()
+    w3.write_apdu_complex_ack_header(ComplexAckFlags { segmented: true, more_follows: false }, 12u8, .Some(5u8), .Some(4u8), CONFIRMED_READ_PROPERTY_MULTIPLE)
+    w3.buf.push_byte(0xAAu8)
+    let a3: ApduView = ApduView.parse(w3.view_of())?
+    assert a3.pdu_type() == .ComplexAck
+    if a3 is .ComplexAck { segmented, more_follows, invoke_id, sequence_number, proposed_window_size, service_choice, service_data } {
+        assert segmented && !more_follows
+        assert invoke_id == 12u8
+        assert sequence_number == .Some(5u8)
+        assert proposed_window_size == .Some(4u8)
+        assert service_choice == CONFIRMED_READ_PROPERTY_MULTIPLE
+        assert service_data.len() == 1u64 && service_data[0u64] == 0xAAu8
+    } else {
+        assert false
+    }
+}
+
+test "apdu_segment_ack_error_reject_abort_and_invalid" {
+    // Type 4: SegmentAck
+    let w4: BacnetWriter = BacnetWriter.new()
+    w4.write_apdu_segment_ack(SegmentAckFlags { negative: true, server: true }, 18u8, 2u8, 16u8)
+    let a4: ApduView = ApduView.parse(w4.view_of())?
+    assert a4.pdu_type() == .SegmentAck
+    assert a4 is .SegmentAck { negative: true, server: true, invoke_id: 18u8, sequence_number: 2u8, window_size: 16u8 }
+
+    // Type 5: Error (standard + wrapped [0]...[/0] composite error)
+    let w5: BacnetWriter = BacnetWriter.new()
+    w5.write_apdu_error(77u8, CONFIRMED_READ_PROPERTY, ERROR_CLASS_PROPERTY, ERROR_CODE_UNKNOWN_PROPERTY)?
+    let a5: ApduView = ApduView.parse(w5.view_of())?
+    assert a5.pdu_type() == .Error
+    assert a5 is .Error { invoke_id: 77u8, service_choice: 12u8, error_class: 2u32, error_code: 32u32 }
+
+    let w5b: BacnetWriter = BacnetWriter.new()
+    w5b.buf.push_byte(0x50u8)
+    w5b.buf.push_byte(88u8)
+    w5b.buf.push_byte(CONFIRMED_WRITE_PROPERTY_MULTIPLE)
+    w5b.write_opening_tag(0u32)?
+    w5b.write_enumerated(ERROR_CLASS_OBJECT)?
+    w5b.write_enumerated(ERROR_CODE_UNKNOWN_OBJECT)?
+    w5b.write_closing_tag(0u32)?
+    assert ApduView.parse(w5b.view_of())? is .Error { invoke_id: 88u8, error_class: 1u32, error_code: 31u32, .. }
+
+    // Type 6: Reject
+    let w6: BacnetWriter = BacnetWriter.new()
+    w6.write_apdu_reject(33u8, REJECT_INVALID_TAG)
+    let a6: ApduView = ApduView.parse(w6.view_of())?
+    assert a6.pdu_type() == .Reject
+    assert a6 is .Reject { invoke_id: 33u8, reject_reason: 4u8 }
+
+    // Type 7: Abort
+    let w7: BacnetWriter = BacnetWriter.new()
+    w7.write_apdu_abort(true, 44u8, ABORT_SEGMENTATION_NOT_SUPPORTED)
+    let a7: ApduView = ApduView.parse(w7.view_of())?
+    assert a7.pdu_type() == .Abort
+    assert a7 is .Abort { server: true, invoke_id: 44u8, abort_reason: 4u8 }
+
+    // Unsupported PDU type (8) & empty
+    let bad8: [u8; 3] = [0x80u8, 0x01u8, 0x02u8]
+    assert (try ApduView.parse(bad8)).is_err()
+    let empty: [u8; 0] = []
+    assert (try ApduView.parse(empty)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 4. ASN.1 BACnet Tag Framing & All 13 Primitive Types (Clause 20.2)
+// ---------------------------------------------------------------------------
+
+test "asn1_tag_framing_spec_examples" {
+    // Extended tag number [85], Double length 8 -> [0xFD, 0x55, 0x08]
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_tag(BacnetTag.primitive(.Context, 85u32, 8u32)?)?
+    let exp1: [u8; 3] = [0xFDu8, 0x55u8, 0x08u8]
+    assert std.bytes.eq(w.view_of(), exp1)
+    let (t1, c1): (BacnetTag, u64) = BacnetTag.decode(w.view_of())?
+    assert c1 == 3u64 && t1.class == .Context && t1.number == 85u32 && t1.primitive_len() == .Some(8u32)
+
+    // Length boundaries: 4, 5, 253, 254 (16-bit), 65535, 65536 (32-bit)
+    let lens: [u32; 6] = [4u32, 5u32, 253u32, 254u32, 65535u32, 65536u32]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let bw: BacnetWriter = BacnetWriter.new()
+        let t: BacnetTag = BacnetTag.primitive(.Context, 0u32, lens[i])?
+        bw.write_tag(t)?
+        let (dec, used): (BacnetTag, u64) = BacnetTag.decode(bw.view_of())?
+        assert used == bw.len()
+        assert dec == t
+        i += 1u64
+    }
+
+    // Opening / Closing low & extended [200] -> 0xFE 0xC8 / 0xFF 0xC8
+    let wo: BacnetWriter = BacnetWriter.new()
+    wo.write_opening_tag(200u32)?
+    wo.write_closing_tag(200u32)?
+    let exp_oc: [u8; 4] = [0xFEu8, 0xC8u8, 0xFFu8, 0xC8u8]
+    assert std.bytes.eq(wo.view_of(), exp_oc)
+    let (to, co): (BacnetTag, u64) = BacnetTag.decode(wo.view_of())?
+    assert to.is_opening() && to.number == 200u32 && co == 2u64
+    let (tc, cc): (BacnetTag, u64) = BacnetTag.decode(wo.view_of()[2u64..4u64])?
+    assert tc.is_closing() && tc.number == 200u32 && cc == 2u64
+
+    // Application Boolean content_octets special case (LVT=1 carries value, 0 content octets follow)
+    let btrue_tag: BacnetTag = BacnetTag.primitive(.Application, TAG_APP_BOOLEAN, 1u32)?
+    assert btrue_tag.content_octets() == 0u64
+
+    // Rejections: reserved extension 0xFF, tag > 254, application opening tag
+    let res_ext: [u8; 2] = [0xF8u8, 0xFFu8]
+    assert (try BacnetTag.decode(res_ext)).is_err()
+    assert (try BacnetTag.primitive(.Context, 255u32, 0u32)).is_err()
+    let app_open: [u8; 1] = [0x06u8]
+    assert (try BacnetTag.decode(app_open)).is_err()
+}
+
+test "asn1_null_and_boolean_app_and_context" {
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_null()
+    w.write_boolean(false)
+    w.write_boolean(true)
+    w.write_context_boolean(6u32, false)?
+    w.write_context_boolean(27u32, true)?
+
+    let raw: [u8] = w.view_of()
+    let pos: u64 = 0u64
+    let c0: u64 = decode_null(raw[pos..raw.len()])?
+    assert c0 == 1u64
+    pos += c0
+    let (bf, c1): (bool, u64) = decode_boolean(raw[pos..raw.len()])?
+    assert !bf && c1 == 1u64
+    pos += c1
+    let (bt, c2): (bool, u64) = decode_boolean(raw[pos..raw.len()])?
+    assert bt && c2 == 1u64
+    pos += c2
+    let (cbf, c3): (bool, u64) = decode_context_boolean(raw[pos..raw.len()], 6u32)?
+    assert !cbf && c3 == 2u64
+    pos += c3
+    let (cbt, c4): (bool, u64) = decode_context_boolean(raw[pos..raw.len()], 27u32)?
+    assert cbt && c4 == 3u64
+    pos += c4
+    assert pos == raw.len()
+
+    // Invalid boolean values
+    let bad_app_b: [u8; 1] = [0x12u8]
+    assert (try decode_boolean(bad_app_b)).is_err()
+    let bad_ctx_b: [u8; 2] = [0x69u8, 0x02u8]
+    assert (try decode_context_boolean(bad_ctx_b, 6u32)).is_err()
+}
+
+test "asn1_unsigned_and_enumerated_boundaries" {
+    // Worked example: Unsigned 72 -> [0x21, 0x48]
+    let w72: BacnetWriter = BacnetWriter.new()
+    w72.write_unsigned(72u32)?
+    let e72: [u8; 2] = [0x21u8, 0x48u8]
+    assert std.bytes.eq(w72.view_of(), e72)
+
+    // Worked example: Context [0] Unsigned 256 -> [0x0A, 0x01, 0x00]
+    let w256: BacnetWriter = BacnetWriter.new()
+    w256.write_context_unsigned(0u32, 256u32)?
+    let e256: [u8; 3] = [0x0Au8, 0x01u8, 0x00u8]
+    assert std.bytes.eq(w256.view_of(), e256)
+
+    // Width boundaries up to u64.MAX
+    let vals: [u64; 10] = [
+        0u64, 255u64, 256u64, 65535u64, 65536u64,
+        16_777_215u64, 16_777_216u64, 4_294_967_295u64, 4_294_967_296u64, std.u64.MAX,
+    ]
+    let elens: [u32; 10] = [1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 4u32, 4u32, 5u32, 8u32]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let bw: BacnetWriter = BacnetWriter.new()
+        bw.write_unsigned64(vals[i])?
+        let (tag, _): (BacnetTag, u64) = BacnetTag.decode(bw.view_of())?
+        assert tag.primitive_len() == .Some(elens[i])
+        let (dec, used): (u64, u64) = decode_unsigned64(bw.view_of())?
+        assert dec == vals[i] && used == bw.len()
+        i += 1u64
+    }
+
+    // Enumerated 0 -> [0x91, 0x00] and u32.MAX
+    let we: BacnetWriter = BacnetWriter.new()
+    we.write_enumerated(0u32)?
+    let ee0: [u8; 2] = [0x91u8, 0x00u8]
+    assert std.bytes.eq(we.view_of(), ee0)
+    let (de0, _): (u32, u64) = decode_enumerated(we.view_of())?
+    assert de0 == 0u32
+
+    // Context unsigned 0-length leniency (matches bacnet-rs 0.4.0)
+    let zero_ctx: [u8; 1] = [0x08u8]
+    let (zc, zused): (u32, u64) = decode_context_unsigned(zero_ctx, 0u32)?
+    assert zc == 0u32 && zused == 1u64
+}
+
+test "asn1_signed_boundaries_positive_and_negative" {
+    // Worked examples: Signed 72 -> [0x31, 0x48]; [5] -72 -> [0x59, 0xB8]; [33] -72 -> [0xF9, 0x21, 0xB8]
+    let w1: BacnetWriter = BacnetWriter.new()
+    w1.write_signed(72i32)?
+    assert std.bytes.eq(w1.view_of(), [0x31u8, 0x48u8])
+
+    let w2: BacnetWriter = BacnetWriter.new()
+    w2.write_context_signed(5u32, -72i32)?
+    assert std.bytes.eq(w2.view_of(), [0x59u8, 0xB8u8])
+    let (d2, u2): (i32, u64) = decode_context_signed(w2.view_of(), 5u32)?
+    assert d2 == -72i32 && u2 == 2u64
+
+    let w3: BacnetWriter = BacnetWriter.new()
+    w3.write_context_signed(33u32, -72i32)?
+    assert std.bytes.eq(w3.view_of(), [0xF9u8, 0x21u8, 0xB8u8])
+    let (d3, u3): (i32, u64) = decode_context_signed(w3.view_of(), 33u32)?
+    assert d3 == -72i32 && u3 == 3u64
+
+    let vals: [i64; 15] = [
+        0i64, 127i64, -128i64, 128i64, -129i64,
+        32767i64, -32768i64, 32768i64, -32769i64,
+        8_388_607i64, -8_388_608i64, 8_388_608i64, -8_388_609i64,
+        std.i64.MAX, std.i64.MIN,
+    ]
+    let elens: [u32; 15] = [
+        1u32, 1u32, 1u32, 2u32, 2u32,
+        2u32, 2u32, 3u32, 3u32,
+        3u32, 3u32, 4u32, 4u32,
+        8u32, 8u32,
+    ]
+    let i: u64 = 0u64
+    while i < 15u64 {
+        let bw: BacnetWriter = BacnetWriter.new()
+        bw.write_signed64(vals[i])?
+        let (tag, _): (BacnetTag, u64) = BacnetTag.decode(bw.view_of())?
+        assert tag.primitive_len() == .Some(elens[i])
+        let (dec, used): (i64, u64) = decode_signed64(bw.view_of())?
+        assert dec == vals[i] && used == bw.len()
+        i += 1u64
+    }
+}
+
+test "asn1_real_and_double_ieee754" {
+    // Worked examples: Real 72.0 -> [0x44, 0x42, 0x90, 0x00, 0x00]
+    let wr: BacnetWriter = BacnetWriter.new()
+    wr.write_real(72.0f32)
+    assert std.bytes.eq(wr.view_of(), [0x44u8, 0x42u8, 0x90u8, 0x00u8, 0x00u8])
+    let (rf, rc): (f32, u64) = decode_real(wr.view_of())?
+    assert std.f32.to_bits(rf) == std.f32.to_bits(72.0f32) && rc == 5u64
+
+    // Worked example: Double 72.0 -> [0x55, 0x08, 0x40, 0x52, 0,0,0,0,0,0]
+    let wd: BacnetWriter = BacnetWriter.new()
+    wd.write_double(72.0f64)
+    assert std.bytes.eq(wd.view_of(), [0x55u8, 0x08u8, 0x40u8, 0x52u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let (df, dc): (f64, u64) = decode_double(wd.view_of())?
+    assert std.f64.to_bits(df) == std.f64.to_bits(72.0f64) && dc == 10u64
+
+    // Special bit patterns (-0.0, +inf, -inf, NaN)
+    let fbits: [u32; 4] = [0x8000_0000u32, 0x7F80_0000u32, 0xFF80_0000u32, 0x7FC0_0001u32]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let bw: BacnetWriter = BacnetWriter.new()
+        bw.write_real_bits(fbits[i])
+        let (got, _): (u32, u64) = decode_real_bits(bw.view_of())?
+        assert got == fbits[i]
+        i += 1u64
+    }
+    let dbits: [u64; 3] = [0x8000_0000_0000_0000u64, 0x7FF0_0000_0000_0000u64, 0xFFF0_0000_0000_0000u64]
+    let j: u64 = 0u64
+    while j < 3u64 {
+        let bw: BacnetWriter = BacnetWriter.new()
+        bw.write_double_bits(dbits[j])
+        let (got, _): (u64, u64) = decode_double_bits(bw.view_of())?
+        assert got == dbits[j]
+        j += 1u64
+    }
+}
+
+test "asn1_octet_string_all_length_tiers" {
+    // Empty -> [0x60]
+    let empty: [u8; 0] = []
+    let w0: BacnetWriter = BacnetWriter.new()
+    w0.write_octet_string(empty)?
+    assert std.bytes.eq(w0.view_of(), [0x60u8])
+    let (d0, c0): ([u8], u64) = decode_octet_string(w0.view_of())?
+    assert d0.is_empty() && c0 == 1u64
+
+    // Worked example X'1234FF' -> [0x63, 0x12, 0x34, 0xFF]
+    let sample: [u8; 3] = [0x12u8, 0x34u8, 0xFFu8]
+    let w1: BacnetWriter = BacnetWriter.new()
+    w1.write_octet_string(sample)?
+    assert std.bytes.eq(w1.view_of(), [0x63u8, 0x12u8, 0x34u8, 0xFFu8])
+    let (d1, c1): ([u8], u64) = decode_octet_string(w1.view_of())?
+    assert std.bytes.eq(d1, sample) && c1 == 4u64
+
+    // Extended length 260 (16-bit marker 254)
+    let big: Vec<u8> = Vec.filled(260u64, 0x5Au8)
+    let w2: BacnetWriter = BacnetWriter.new()
+    w2.write_octet_string(big.view_of())?
+    assert w2.len() == 264u64
+    let (d2, c2): ([u8], u64) = decode_octet_string(w2.view_of())?
+    assert d2.len() == 260u64 && c2 == 264u64
+}
+
+test "asn1_character_string_all_charsets" {
+    // UTF-8 worked example: "This is a BACnet string!" -> 0x75, 0x19, 0x00, ...
+    let w1: BacnetWriter = BacnetWriter.new()
+    w1.write_character_string_utf8("This is a BACnet string!")?
+    assert w1.view_of()[0u64] == 0x75u8 && w1.view_of()[1u64] == 0x19u8 && w1.view_of()[2u64] == 0x00u8
+    let (cs1, c1): (CharStringView, u64) = decode_character_string(w1.view_of())?
+    assert cs1.charset == .Utf8 && c1 == w1.len()
+    cs1.validate_utf8()?
+    assert cs1.to_str()? == "This is a BACnet string!"
+
+    // UTF-8 multibyte ("Français")
+    let w2: BacnetWriter = BacnetWriter.new()
+    w2.write_character_string_utf8("Français")?
+    let (cs2, _): (CharStringView, u64) = decode_character_string(w2.view_of())?
+    assert cs2.to_str()? == "Français"
+
+    // ISO-8859-1 (0x05): 'e' + 0xE9 ('é')
+    let lat_raw: [u8; 4] = [0x73u8, 0x05u8, 0x65u8, 0xE9u8]
+    let (cs3, _): (CharStringView, u64) = decode_character_string(lat_raw)?
+    assert cs3.charset == .Iso8859_1
+    assert cs3.to_str()? == "eé"
+
+    // UCS-2 BE (0x04): "Hi"
+    let ucs2_raw: [u8; 7] = [0x75u8, 0x05u8, 0x04u8, 0x00u8, 0x48u8, 0x00u8, 0x69u8]
+    let (cs4, _): (CharStringView, u64) = decode_character_string(ucs2_raw)?
+    assert cs4.charset == .Ucs2 && cs4.to_str()? == "Hi"
+
+    // UCS-4 BE (0x03): "A" + U+1F600
+    let ucs4_raw: [u8; 11] = [
+        0x75u8, 0x09u8, 0x03u8,
+        0x00u8, 0x00u8, 0x00u8, 0x41u8,
+        0x00u8, 0x01u8, 0xF6u8, 0x00u8,
+    ]
+    let (cs5, _): (CharStringView, u64) = decode_character_string(ucs4_raw)?
+    assert cs5.charset == .Ucs4 && cs5.to_str()? == "A😀"
+
+    // DBCS CP850 (0x01 0x03 0x52) "OK"
+    let dbcs_raw: [u8; 7] = [0x75u8, 0x05u8, 0x01u8, 0x03u8, 0x52u8, 0x4Fu8, 0x4Bu8]
+    let (cs6, _): (CharStringView, u64) = decode_character_string(dbcs_raw)?
+    assert cs6.charset == .Dbcs { code_page: 850u16 } && cs6.to_str()? == "OK"
+
+    // Re-encode DBCS preserves original charset byte-for-byte
+    let wr: BacnetWriter = BacnetWriter.new()
+    wr.write_character_string(cs6)?
+    assert std.bytes.eq(wr.view_of(), dbcs_raw)
+
+    // Reserved charset 0x06 rejected; invalid UTF-8 rejected on validate/to_str
+    let bad_cs: [u8; 3] = [0x72u8, 0x06u8, 0x41u8]
+    assert (try decode_character_string(bad_cs)).is_err()
+    let bad_u8: [u8; 3] = [0x72u8, 0x00u8, 0xFFu8]
+    let (cs_bad, _): (CharStringView, u64) = decode_character_string(bad_u8)?
+    assert (try cs_bad.validate_utf8()).is_err()
+    assert (try cs_bad.to_str()).is_err()
+}
+
+test "asn1_bit_string_spec_and_edges" {
+    // Worked example B'10101' -> [0x82, 0x03, 0xA8]
+    let octs: [u8; 1] = [0xA8u8]
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_bit_string(BitStringView { unused_bits: 3u8, octets: octs })?
+    assert std.bytes.eq(w.view_of(), [0x82u8, 0x03u8, 0xA8u8])
+    let (bs, c): (BitStringView, u64) = decode_bit_string(w.view_of())?
+    assert c == 3u64 && bs.bit_len() == 5u64
+    assert bs.bit_at(0u64) && !bs.bit_at(1u64) && bs.bit_at(2u64) && !bs.bit_at(3u64) && bs.bit_at(4u64)
+    assert !bs.bit_at(5u64)
+
+    // Empty BitString -> [0x81, 0x00]
+    let empty: [u8; 0] = []
+    let w0: BacnetWriter = BacnetWriter.new()
+    w0.write_bit_string(BitStringView { unused_bits: 0u8, octets: empty })?
+    assert std.bytes.eq(w0.view_of(), [0x81u8, 0x00u8])
+    let (bs0, _): (BitStringView, u64) = decode_bit_string(w0.view_of())?
+    assert bs0.bit_len() == 0u64
+
+    // Rejections: unused > 7 or empty with non-zero unused
+    let bad_u: [u8; 3] = [0x82u8, 0x08u8, 0xA8u8]
+    assert (try decode_bit_string(bad_u)).is_err()
+    let bad_e: [u8; 2] = [0x81u8, 0x01u8]
+    assert (try decode_bit_string(bad_e)).is_err()
+}
+
+test "asn1_date_time_and_object_identifier" {
+    // Worked example Date: 1991-01-24 Thu -> [0xA4, 0x5B, 0x01, 0x18, 0x04]
+    let wd: BacnetWriter = BacnetWriter.new()
+    wd.write_date(BacnetDate.new(1991u16, 1u8, 24u8, 4u8)?)?
+    assert std.bytes.eq(wd.view_of(), [0xA4u8, 0x5Bu8, 0x01u8, 0x18u8, 0x04u8])
+    let (dt, dc): (BacnetDate, u64) = decode_date(wd.view_of())?
+    assert dt == BacnetDate { year: 1991u16, month: 1u8, day: 24u8, weekday: 4u8 } && dc == 5u64
+
+    // Unspecified wildcard Date & year bounds (1900..=2154 ok, 2155 rejected)
+    let wu: BacnetWriter = BacnetWriter.new()
+    wu.write_date(BacnetDate.unspecified())?
+    assert std.bytes.eq(wu.view_of(), [0xA4u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+    let (du, _): (BacnetDate, u64) = decode_date(wu.view_of())?
+    assert du == BacnetDate.unspecified()
+    assert (try BacnetDate.new(2155u16, 1u8, 1u8, 1u8)).is_err()
+    assert (try BacnetDate.new(1899u16, 1u8, 1u8, 1u8)).is_err()
+
+    // Worked example Time: 17:35:45.17 -> [0xB4, 0x11, 0x23, 0x2D, 0x11]
+    let wt: BacnetWriter = BacnetWriter.new()
+    wt.write_time(BacnetTime.new(17u8, 35u8, 45u8, 17u8))
+    assert std.bytes.eq(wt.view_of(), [0xB4u8, 0x11u8, 0x23u8, 0x2Du8, 0x11u8])
+    let (tm, tc): (BacnetTime, u64) = decode_time(wt.view_of())?
+    assert tm == BacnetTime { hour: 17u8, minute: 35u8, second: 45u8, hundredths: 17u8 } && tc == 5u64
+
+    // Worked example ObjectIdentifier: (BinaryInput=3, 15) -> [0xC4, 0x00, 0xC0, 0x00, 0x0F]
+    let wo: BacnetWriter = BacnetWriter.new()
+    let oid: ObjectIdentifier = ObjectIdentifier.new(OBJ_BINARY_INPUT, 15u32)?
+    wo.write_object_identifier(oid)?
+    assert std.bytes.eq(wo.view_of(), [0xC4u8, 0x00u8, 0xC0u8, 0x00u8, 0x0Fu8])
+    let (do1, oc1): (ObjectIdentifier, u64) = decode_object_identifier(wo.view_of())?
+    assert do1 == oid && oc1 == 5u64
+
+    // Boundary & out-of-range ObjectIdentifier
+    let max_id: ObjectIdentifier = ObjectIdentifier.new(1023u32, 0x3F_FFFFu32)?
+    assert max_id.is_valid() && ObjectIdentifier.from_u32(max_id.to_u32()?) == max_id
+    assert (try ObjectIdentifier.new(1024u32, 0u32)).is_err()
+    assert (try ObjectIdentifier.new(8u32, 0x40_0000u32)).is_err()
+}
+
+test "asn1_tag_iter_and_constructed_nesting" {
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_opening_tag(3u32)?
+    w.write_context_unsigned(0u32, 42u32)?
+    w.write_opening_tag(3u32)?
+    w.write_real(21.5f32)
+    w.write_boolean(true)
+    w.write_closing_tag(3u32)?
+    w.write_closing_tag(3u32)?
+
+    let raw: [u8] = w.view_of()
+    let it: BacnetTagIter = BacnetTagIter.new(raw)
+    let count: u64 = 0u64
+    loop {
+        let .Some(_) = it.next()? else { break }
+        count += 1u64
+    }
+    assert count == 7u64
+    assert it.remaining().is_empty()
+
+    // scan_constructed_body skips nested [3]...[/3] properly
+    let open_len: u64 = decode_opening_tag(raw, 3u32)?
+    let (inner, consumed): ([u8], u64) = scan_constructed_body(raw[open_len..raw.len()], 3u32)?
+    assert open_len + consumed == raw.len()
+    assert inner.len() == raw.len() - 2u64
+
+    // Unclosed constructed tag fails
+    assert (try scan_constructed_body(inner, 3u32)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Core ASHRAE 135 Service Tests
+// ---------------------------------------------------------------------------
+
+test "service_who_is_and_i_am" {
+    let empty: [u8; 0] = []
+    let wi_all: WhoIsView = WhoIsView.parse(empty)?
+    assert wi_all.low_limit.is_none() && wi_all.high_limit.is_none()
+    assert wi_all.matches(0u32) && wi_all.matches(4_194_302u32)
+
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_who_is(.Some(1000u32), .Some(2000u32))?
+    let wi_r: WhoIsView = WhoIsView.parse(w.view_of())?
+    assert wi_r.low_limit == .Some(1000u32) && wi_r.high_limit == .Some(2000u32)
+    assert wi_r.matches(1500u32) && !wi_r.matches(999u32) && !wi_r.matches(2001u32)
+
+    // Low without high fails
+    let bad_wi: BacnetWriter = BacnetWriter.new()
+    bad_wi.write_context_unsigned(0u32, 100u32)?
+    assert (try WhoIsView.parse(bad_wi.view_of())).is_err()
+
+    // I-Am
+    let wia: BacnetWriter = BacnetWriter.new()
+    let dev_id: ObjectIdentifier = ObjectIdentifier.new(OBJ_DEVICE, 12345u32)?
+    wia.write_i_am(dev_id, 1476u32, .Both, 260u16)?
+    let iam: IAmView = IAmView.parse(wia.view_of())?
+    assert iam.device_id == dev_id
+    assert iam.max_apdu_length == 1476u32
+    assert iam.segmentation == .Both
+    assert iam.vendor_id == 260u16
+}
+
+test "service_read_property_and_write_property" {
+    let oid: ObjectIdentifier = ObjectIdentifier.new(OBJ_ANALOG_INPUT, 7u32)?
+    let wreq: BacnetWriter = BacnetWriter.new()
+    wreq.write_read_property_req(oid, PROP_OBJECT_LIST, .Some(3u32))?
+    let rreq: ReadPropertyReqView = ReadPropertyReqView.parse(wreq.view_of())?
+    assert rreq.object_id == oid && rreq.property_id == PROP_OBJECT_LIST && rreq.array_index == .Some(3u32)
+
+    let wack: BacnetWriter = BacnetWriter.new()
+    wack.write_read_property_ack_single(oid, PROP_PRESENT_VALUE, .None, .Real { bits: std.f32.to_bits(22.75f32) })?
+    let rack: ReadPropertyAckView = ReadPropertyAckView.parse(wack.view_of())?
+    assert rack.object_id == oid && rack.property_id == PROP_PRESENT_VALUE && rack.array_index.is_none()
+    let vit: BacnetValueIter = rack.values()
+    let .Some(v1) = vit.next()? else { assert false; return }
+    assert v1 == .Real { bits: std.f32.to_bits(22.75f32) }
+    assert vit.next()?.is_none()
+
+    // WriteProperty with priority 8 and nested [3]...[/3] inside value
+    let wwp: BacnetWriter = BacnetWriter.new()
+    wwp.write_context_object_id(0u32, oid)?
+    wwp.write_context_enumerated(1u32, PROP_PRESENT_VALUE)?
+    wwp.write_opening_tag(3u32)?
+    wwp.write_opening_tag(3u32)?
+    wwp.write_unsigned(99u32)?
+    wwp.write_closing_tag(3u32)?
+    wwp.write_closing_tag(3u32)?
+    wwp.write_context_unsigned(4u32, 8u32)?
+    let wp: WritePropertyReqView = WritePropertyReqView.parse(wwp.view_of())?
+    assert wp.object_id == oid && wp.property_id == PROP_PRESENT_VALUE && wp.priority == .Some(8u8)
+    assert wp.values_raw.len() == 4u64
+}
+
+test "service_read_property_multiple_req_and_ack" {
+    let oid1: ObjectIdentifier = ObjectIdentifier.new(OBJ_ANALOG_INPUT, 1u32)?
+    let oid2: ObjectIdentifier = ObjectIdentifier.new(OBJ_BINARY_VALUE, 2u32)?
+
+    // RPM Request
+    let wreq: BacnetWriter = BacnetWriter.new()
+    wreq.write_context_object_id(0u32, oid1)?
+    wreq.write_opening_tag(1u32)?
+    wreq.write_context_enumerated(0u32, PROP_PRESENT_VALUE)?
+    wreq.write_context_enumerated(0u32, PROP_OBJECT_NAME)?
+    wreq.write_closing_tag(1u32)?
+    wreq.write_context_object_id(0u32, oid2)?
+    wreq.write_opening_tag(1u32)?
+    wreq.write_context_enumerated(0u32, PROP_PRIORITY_ARRAY)?
+    wreq.write_context_unsigned(1u32, 8u32)?
+    wreq.write_closing_tag(1u32)?
+
+    let rit: ReadPropertyMultipleReqIter = ReadPropertyMultipleReqIter.new(wreq.view_of())
+    let .Some(s1) = rit.next()? else { assert false; return }
+    assert s1.object_id == oid1
+    let r1it: PropertyRefIter = s1.refs()
+    assert r1it.next()? == .Some(PropertyRefView { property_id: PROP_PRESENT_VALUE, array_index: .None })
+    assert r1it.next()? == .Some(PropertyRefView { property_id: PROP_OBJECT_NAME, array_index: .None })
+    assert r1it.next()?.is_none()
+
+    let .Some(s2) = rit.next()? else { assert false; return }
+    assert s2.object_id == oid2
+    let r2it: PropertyRefIter = s2.refs()
+    assert r2it.next()? == .Some(PropertyRefView { property_id: PROP_PRIORITY_ARRAY, array_index: .Some(8u32) })
+    assert rit.next()?.is_none()
+
+    // RPM Ack mixing [4] values and [5] property error
+    let wack: BacnetWriter = BacnetWriter.new()
+    wack.write_context_object_id(0u32, oid1)?
+    wack.write_opening_tag(1u32)?
+    wack.write_context_enumerated(2u32, PROP_PRESENT_VALUE)?
+    wack.write_opening_tag(4u32)?
+    wack.write_real(24.5f32)
+    wack.write_closing_tag(4u32)?
+    wack.write_context_enumerated(2u32, PROP_DESCRIPTION)?
+    wack.write_opening_tag(5u32)?
+    wack.write_enumerated(ERROR_CLASS_PROPERTY)?
+    wack.write_enumerated(ERROR_CODE_UNKNOWN_PROPERTY)?
+    wack.write_closing_tag(5u32)?
+    wack.write_closing_tag(1u32)?
+
+    let ait: ReadPropertyMultipleAckIter = ReadPropertyMultipleAckIter.new(wack.view_of())
+    let .Some(res1) = ait.next()? else { assert false; return }
+    assert res1.object_id == oid1
+    let pit: PropertyResultIter = res1.results()
+    let .Some(p1) = pit.next()? else { assert false; return }
+    assert p1.property_id == PROP_PRESENT_VALUE
+    if p1.body is .Values { raw } {
+        let vi: BacnetValueIter = BacnetValueIter.new(raw)
+        assert vi.next()? == .Some(.Real { bits: std.f32.to_bits(24.5f32) })
+    } else {
+        assert false
+    }
+    let .Some(p2) = pit.next()? else { assert false; return }
+    assert p2.property_id == PROP_DESCRIPTION
+    assert p2.body is .Error { error_class: 2u32, error_code: 32u32 }
+    assert pit.next()?.is_none()
+    assert ait.next()?.is_none()
+}
+
+test "service_cov_notification_subscribe_cov_and_time_sync" {
+    let dev: ObjectIdentifier = ObjectIdentifier.new(OBJ_DEVICE, 1001u32)?
+    let obj: ObjectIdentifier = ObjectIdentifier.new(OBJ_ANALOG_INPUT, 4u32)?
+    let flags_oct: [u8; 1] = [0x00u8]
+
+    let wcov: BacnetWriter = BacnetWriter.new()
+    wcov.write_context_unsigned(0u32, 77u32)?
+    wcov.write_context_object_id(1u32, dev)?
+    wcov.write_context_object_id(2u32, obj)?
+    wcov.write_context_unsigned(3u32, 1800u32)?
+    wcov.write_opening_tag(4u32)?
+    wcov.write_context_enumerated(0u32, PROP_PRESENT_VALUE)?
+    wcov.write_opening_tag(2u32)?
+    wcov.write_real(19.25f32)
+    wcov.write_closing_tag(2u32)?
+    wcov.write_context_unsigned(3u32, 10u32)?
+    wcov.write_context_enumerated(0u32, PROP_STATUS_FLAGS)?
+    wcov.write_opening_tag(2u32)?
+    wcov.write_bit_string(BitStringView { unused_bits: 4u8, octets: flags_oct })?
+    wcov.write_closing_tag(2u32)?
+    wcov.write_closing_tag(4u32)?
+
+    let cov: CovNotificationView = CovNotificationView.parse(wcov.view_of())?
+    assert cov.subscriber_process_id == 77u32
+    assert cov.initiating_device_id == dev
+    assert cov.monitored_object_id == obj
+    assert cov.time_remaining == 1800u32
+    let pit: CovPropertyIter = cov.properties()
+    let .Some(cp1) = pit.next()? else { assert false; return }
+    assert cp1.property_id == PROP_PRESENT_VALUE && cp1.priority == .Some(10u8)
+    let .Some(cp2) = pit.next()? else { assert false; return }
+    assert cp2.property_id == PROP_STATUS_FLAGS && cp2.priority.is_none()
+    assert pit.next()?.is_none()
+
+    // SubscribeCOV
+    let wsub: BacnetWriter = BacnetWriter.new()
+    wsub.write_subscribe_cov_req(9u32, obj, .Some(true), .Some(3600u32))?
+    let sub: SubscribeCovReqView = SubscribeCovReqView.parse(wsub.view_of())?
+    assert sub.subscriber_process_id == 9u32 && sub.monitored_object_id == obj
+    assert sub.issue_confirmed_notifications == .Some(true) && sub.lifetime == .Some(3600u32)
+
+    // TimeSync + mnemonics
+    let wts: BacnetWriter = BacnetWriter.new()
+    let dt: BacnetDate = BacnetDate.new(2026u16, 12u8, 31u8, 4u8)?
+    let tm: BacnetTime = BacnetTime.new(11u8, 30u8, 0u8, 50u8)
+    wts.write_time_sync(dt, tm)?
+    let ts: TimeSyncView = TimeSyncView.parse(wts.view_of())?
+    assert ts.date == dt && ts.time == tm
+
+    assert object_type_name(OBJ_DEVICE) == "device"
+    assert property_name(PROP_PRESENT_VALUE) == "present-value"
+    assert confirmed_service_name(CONFIRMED_READ_PROPERTY) == "read-property"
+    assert unconfirmed_service_name(UNCONFIRMED_WHO_IS) == "who-is"
+    assert error_class_name(ERROR_CLASS_PROPERTY) == "property"
+    assert reject_reason_name(REJECT_INVALID_TAG) == "invalid-tag"
+    assert abort_reason_name(ABORT_BUFFER_OVERFLOW) == "buffer-overflow"
+}
+
+test "full_stack_slice_writer_and_growable_writer_bit_parity" {
+    let oid: ObjectIdentifier = ObjectIdentifier.new(OBJ_ANALOG_OUTPUT, 12u32)?
+    let dmac: [u8; 1] = [0x09u8]
+    let origin: BvlcOriginAddr = BvlcOriginAddr { ip: [10u8, 20u8, 30u8, 40u8], port: BACNET_IP_PORT }
+
+    // Growable writer
+    let gw: BacnetWriter = BacnetWriter.new()
+    let gm: u64 = gw.begin_bvlc_forwarded(origin)
+    gw.write_npdu(
+        NpduControl.local(true, NPDU_PRIORITY_CRITICAL_EQUIPMENT),
+        .Some(NetworkAddrView { net: 500u16, addr: dmac }),
+        .None,
+        .Some(254u8),
+    )?
+    gw.write_apdu_confirmed_request_header(
+        ConfirmedReqFlags.unsegmented(true),
+        .Four,
+        .Up1476,
+        21u8,
+        .None,
+        .None,
+        CONFIRMED_WRITE_PROPERTY,
+    )
+    gw.write_write_property_req_single(oid, PROP_PRESENT_VALUE, .None, .Real { bits: std.f32.to_bits(50.0f32) }, .Some(8u8))?
+    gw.end_bvlc(gm)?
+
+    // Zero-alloc SliceBacnetWriter
+    let buf: [u8; 128] = [0u8; 128]
+    let sw: SliceBacnetWriter = SliceBacnetWriter.new()
+    let sm: u64 = sw.begin_bvlc_forwarded(mut buf, origin)?
+    sw.write_npdu(
+        mut buf,
+        NpduControl.local(true, NPDU_PRIORITY_CRITICAL_EQUIPMENT),
+        .Some(NetworkAddrView { net: 500u16, addr: dmac }),
+        .None,
+        .Some(254u8),
+    )?
+    sw.write_apdu_confirmed_request_header(
+        mut buf,
+        ConfirmedReqFlags.unsegmented(true),
+        .Four,
+        .Up1476,
+        21u8,
+        .None,
+        .None,
+        CONFIRMED_WRITE_PROPERTY,
+    )?
+    sw.write_write_property_req_single(mut buf, oid, PROP_PRESENT_VALUE, .None, .Real { bits: std.f32.to_bits(50.0f32) }, .Some(8u8))?
+    sw.end_bvlc(mut buf, sm)?
+
+    assert sw.written_len() == gw.len()
+    assert std.bytes.eq(buf[0u64..sw.written_len()], gw.view_of())
+
+    // Decode entire stack
+    let frame: BvlcFrameView = BvlcFrameView.parse(buf[0u64..sw.written_len()])?
+    let .Some(npdu_raw) = frame.npdu_bytes() else { assert false; return }
+    let npdu: NpduView = NpduView.parse(npdu_raw)?
+    let .Some(apdu_raw) = npdu.apdu_bytes() else { assert false; return }
+    let apdu: ApduView = ApduView.parse(apdu_raw)?
+    if apdu is .ConfirmedRequest { service_choice, service_data, .. } {
+        assert service_choice == CONFIRMED_WRITE_PROPERTY
+        let wp: WritePropertyReqView = WritePropertyReqView.parse(service_data)?
+        assert wp.object_id == oid && wp.priority == .Some(8u8)
+        let vi: BacnetValueIter = wp.values()
+        assert vi.next()? == .Some(.Real { bits: std.f32.to_bits(50.0f32) })
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Additional Edge-Case, Coverage, and Spec Compliance Tests
+// ---------------------------------------------------------------------------
+
+test "bvlc_multiple_bdt_fdt_entries_and_slice_helpers" {
+    let bdt_ack: [u8; 24] = [
+        0x81u8, 0x03u8, 0x00u8, 0x18u8,
+        192u8, 168u8, 1u8, 1u8, 0xBAu8, 0xC0u8, 255u8, 255u8, 255u8, 0u8,
+        192u8, 168u8, 2u8, 1u8, 0xBAu8, 0xC1u8, 255u8, 255u8, 0u8, 0u8,
+    ]
+    let f: BvlcFrameView = BvlcFrameView.parse(bdt_ack)?
+    if f.payload is .ReadBdtAck { entries_raw } {
+        let e0: BdtEntry = BdtEntry.parse_at(entries_raw, 0u64)?
+        let e1: BdtEntry = BdtEntry.parse_at(entries_raw, 1u64)?
+        assert e0.ip == [192u8, 168u8, 1u8, 1u8] && e0.port == 47808u16
+        assert e1.ip == [192u8, 168u8, 2u8, 1u8] && e1.port == 47809u16 && e1.mask == [255u8, 255u8, 0u8, 0u8]
+        assert (try BdtEntry.parse_at(entries_raw, 2u64)).is_err()
+    } else {
+        assert false
+    }
+
+    // SliceBacnetWriter BVLC control frames + BufferTooSmall
+    let buf: [u8; 32] = [0u8; 32]
+    let sw: SliceBacnetWriter = SliceBacnetWriter.new()
+    sw.write_bvlc_result(mut buf, BVLC_RESULT_REGISTER_FD_NAK)?
+    sw.write_bvlc_register_foreign_device(mut buf, 900u16)?
+    sw.write_bvlc_delete_fdt_entry(mut buf, BvlcOriginAddr { ip: [10u8, 1u8, 2u8, 3u8], port: 47808u16 })?
+    assert sw.written_len() == 22u64
+    let sit: BvlcStreamIter = BvlcStreamIter.new(buf[0u64..sw.written_len()])
+    assert sit.next()?.is_some()
+    assert sit.next()?.is_some()
+    assert sit.next()?.is_some()
+    assert sit.next()?.is_none()
+
+    let tiny: [u8; 3] = [0u8; 3]
+    let sw2: SliceBacnetWriter = SliceBacnetWriter.new()
+    assert (try sw2.write_bvlc_result(mut tiny, 0u16)).is_err()
+}
+
+test "npdu_all_12_standard_network_message_types" {
+    let codes: [u8; 12] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8,
+        0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x12u8, 0x13u8,
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let mt: NetworkMessageType = NetworkMessageType.from_u8(codes[i])?
+        assert mt.to_u8() == codes[i]
+        let payload: [u8; 2] = [0x00u8, codes[i]]
+        let w: BacnetWriter = BacnetWriter.new()
+        w.write_npdu(NpduControl.new(NPDU_PRIORITY_NORMAL).with_network_msg(), .None, .None, .None)?
+        w.write_network_message(mt, .None, payload)?
+        let nv: NpduView = NpduView.parse(w.view_of())?
+        let .Some(nm) = nv.network_message()? else { assert false; return }
+        assert nm.message_type == mt && nm.data.len() == 2u64
+        i += 1u64
+    }
+}
+
+test "npdu_priorities_and_reserved_control_bit4" {
+    let p: u8 = 0u8
+    while p < 4u8 {
+        let c: NpduControl = NpduControl.local(true, p)
+        assert c.priority() == p && c.expecting_reply() && !c.has_reserved_bits()
+        p += 1u8
+    }
+    let bad_bit4: [u8; 2] = [0x01u8, 0x10u8]
+    assert (try NpduView.parse(bad_bit4)).is_err()
+}
+
+test "apdu_max_segments_and_max_apdu_size_tables" {
+    let s: u8 = 0u8
+    while s < 8u8 {
+        let ms: MaxSegments = MaxSegments.from_u8(s)
+        assert ms.to_u8() == s
+        s += 1u8
+    }
+    let expected_octets: [u32; 6] = [50u32, 128u32, 206u32, 480u32, 1024u32, 1476u32]
+    let m: u8 = 0u8
+    while m < 6u8 {
+        let sz: MaxApduSize = MaxApduSize.from_u8(m)
+        assert sz.to_u8() == m
+        assert sz.max_octets() == expected_octets[m.to_u64()]
+        m += 1u8
+    }
+    assert MaxApduSize.from_u8(15u8) == .Up50
+}
+
+test "apdu_multibyte_error_codes_and_truncations" {
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_apdu_error(99u8, CONFIRMED_READ_PROPERTY, 512u32, 1025u32)?
+    let ap: ApduView = ApduView.parse(w.view_of())?
+    assert ap is .Error { invoke_id: 99u8, service_choice: 12u8, error_class: 512u32, error_code: 1025u32 }
+
+    // Truncated PDUs
+    assert (try ApduView.parse([0x00u8, 0x05u8, 0x01u8])).is_err()
+    assert (try ApduView.parse([0x08u8, 0x05u8, 0x01u8, 0x00u8, 0x04u8])).is_err()
+    assert (try ApduView.parse([0x10u8])).is_err()
+    assert (try ApduView.parse([0x20u8, 0x01u8])).is_err()
+    assert (try ApduView.parse([0x30u8, 0x01u8])).is_err()
+    assert (try ApduView.parse([0x38u8, 0x01u8, 0x00u8, 0x04u8])).is_err()
+    assert (try ApduView.parse([0x40u8, 0x01u8, 0x00u8])).is_err()
+    assert (try ApduView.parse([0x50u8, 0x01u8, 0x0Cu8, 0x91u8])).is_err()
+    assert (try ApduView.parse([0x60u8, 0x01u8])).is_err()
+    assert (try ApduView.parse([0x71u8, 0x01u8])).is_err()
+}
+
+test "asn1_context_real_double_octet_char_and_u64" {
+    let buf: [u8; 128] = [0u8; 128]
+    let sw: SliceBacnetWriter = SliceBacnetWriter.new()
+    // Context [0] Real (4B)
+    sw.write_tag(mut buf, BacnetTag.primitive(.Context, 0u32, 4u32)?)?
+    sw.write_u32_be(mut buf, std.f32.to_bits(-12.5f32))?
+    // Context [1] Double (8B)
+    sw.write_tag(mut buf, BacnetTag.primitive(.Context, 1u32, 8u32)?)?
+    sw.write_u64_be(mut buf, std.f64.to_bits(3.141592653589793f64))?
+    // Context [2] OctetString
+    let octs: [u8; 3] = [0x01u8, 0x02u8, 0x03u8]
+    sw.write_context_octet_string(mut buf, 2u32, octs)?
+    // Context [5] CharacterString (UTF-8 "Zone-A")
+    sw.write_tag(mut buf, BacnetTag.primitive(.Context, 5u32, 7u32)?)?
+    sw.write_u8(mut buf, CHARSET_UTF8)?
+    sw.write_str_bytes(mut buf, "Zone-A")?
+    // Context [19] Unsigned64 (6 bytes)
+    let u64v: u64 = 0x01_23_45_67_89_ABu64
+    sw.write_tag(mut buf, BacnetTag.primitive(.Context, 19u32, 6u32)?)?
+    sw.write_bytes(mut buf, [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8])?
+
+    let wire: [u8] = buf[0u64..sw.written_len()]
+    let pos: u64 = 0u64
+    let (rb, c1): (u32, u64) = decode_context_real_bits(wire[pos..wire.len()], 0u32)?
+    assert rb == std.f32.to_bits(-12.5f32)
+    pos += c1
+    let (db, c2): (u64, u64) = decode_context_double_bits(wire[pos..wire.len()], 1u32)?
+    assert db == std.f64.to_bits(3.141592653589793f64)
+    pos += c2
+    let (os, c3): ([u8], u64) = decode_context_octet_string(wire[pos..wire.len()], 2u32)?
+    assert std.bytes.eq(os, octs)
+    pos += c3
+    let (cs, c4): (CharStringView, u64) = decode_context_character_string(wire[pos..wire.len()], 5u32)?
+    assert cs.to_str()? == "Zone-A"
+    pos += c4
+    let (u64d, c5): (u64, u64) = decode_context_unsigned64(wire[pos..wire.len()], 19u32)?
+    assert u64d == u64v
+    pos += c5
+    assert pos == wire.len()
+}
+
+test "asn1_character_string_surrogates_jis_and_errors" {
+    // UCS-2 surrogate pair U+D83D U+DE00 -> U+1F600 (😀)
+    let ucs2_emoji: [u8; 7] = [0x75u8, 0x05u8, 0x04u8, 0xD8u8, 0x3Du8, 0xDEu8, 0x00u8]
+    let (cs1, _): (CharStringView, u64) = decode_character_string(ucs2_emoji)?
+    assert cs1.to_str()? == "😀"
+
+    // Lone high surrogate in UCS-2 rejected
+    let lone_sur: [u8; 4] = [0x73u8, 0x04u8, 0xD8u8, 0x00u8]
+    let (cs2, _): (CharStringView, u64) = decode_character_string(lone_sur)?
+    assert (try cs2.to_str()).is_err()
+
+    // Surrogate scalar in UCS-4 rejected
+    let bad_ucs4: [u8; 7] = [0x75u8, 0x05u8, 0x03u8, 0x00u8, 0x00u8, 0xD8u8, 0x00u8]
+    let (cs3, _): (CharStringView, u64) = decode_character_string(bad_ucs4)?
+    assert (try cs3.to_str()).is_err()
+
+    // JIS X 0208 ASCII accepted, high-byte rejected
+    let jis_ok: [u8; 4] = [0x73u8, 0x02u8, 0x4Fu8, 0x4Bu8]
+    let (cs4, _): (CharStringView, u64) = decode_character_string(jis_ok)?
+    assert cs4.charset == .JisX0208 && cs4.to_str()? == "OK"
+    let jis_hi: [u8; 3] = [0x72u8, 0x02u8, 0x81u8]
+    let (cs5, _): (CharStringView, u64) = decode_character_string(jis_hi)?
+    assert (try cs5.to_str()).is_err()
+
+    // Truncated DBCS missing code page byte rejected at decode
+    let bad_dbcs: [u8; 3] = [0x72u8, 0x01u8, 0x03u8]
+    assert (try decode_character_string(bad_dbcs)).is_err()
+}
+
+test "asn1_max_depth_and_unmatched_closing_tag" {
+    let w: BacnetWriter = BacnetWriter.new()
+    let i: u32 = 0u32
+    while i < MAX_TAG_DEPTH + 1u32 {
+        w.write_opening_tag(0u32)?
+        i += 1u32
+    }
+    w.write_closing_tag(0u32)?
+    assert (try scan_constructed_body(w.view_of(), 0u32)).is_err()
+
+    // Mismatched closing tag [2] when expecting [/3]
+    let bad_close: [u8; 1] = [0x2Fu8]
+    assert (try scan_constructed_body(bad_close, 3u32)).is_err()
+}
+
+test "service_read_property_ack_array_all_and_multivalue" {
+    let oid: ObjectIdentifier = ObjectIdentifier.new(OBJ_DEVICE, 100u32)?
+    let obj1: ObjectIdentifier = ObjectIdentifier.new(OBJ_ANALOG_INPUT, 1u32)?
+    let obj2: ObjectIdentifier = ObjectIdentifier.new(OBJ_BINARY_INPUT, 2u32)?
+    let obj3: ObjectIdentifier = ObjectIdentifier.new(OBJ_ANALOG_OUTPUT, 3u32)?
+
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_context_object_id(0u32, oid)?
+    w.write_context_enumerated(1u32, PROP_OBJECT_LIST)?
+    w.write_context_unsigned(2u32, BACNET_ARRAY_ALL)?
+    w.write_opening_tag(3u32)?
+    w.write_object_identifier(obj1)?
+    w.write_object_identifier(obj2)?
+    w.write_object_identifier(obj3)?
+    w.write_closing_tag(3u32)?
+
+    let ack: ReadPropertyAckView = ReadPropertyAckView.parse(w.view_of())?
+    assert ack.array_index.is_none()
+    let vit: BacnetValueIter = ack.values()
+    assert vit.next()? == .Some(.ObjectIdentifier { value: obj1 })
+    assert vit.next()? == .Some(.ObjectIdentifier { value: obj2 })
+    assert vit.next()? == .Some(.ObjectIdentifier { value: obj3 })
+    assert vit.next()?.is_none()
+}
+
+test "service_write_property_relinquish_null_with_array_index" {
+    let oid: ObjectIdentifier = ObjectIdentifier.new(OBJ_ANALOG_OUTPUT, 4u32)?
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_write_property_req_single(oid, PROP_PRIORITY_ARRAY, .Some(12u32), .Null, .Some(12u8))?
+    let wp: WritePropertyReqView = WritePropertyReqView.parse(w.view_of())?
+    assert wp.object_id == oid && wp.property_id == PROP_PRIORITY_ARRAY
+    assert wp.array_index == .Some(12u32) && wp.priority == .Some(12u8)
+    let vit: BacnetValueIter = wp.values()
+    assert vit.next()? == .Some(.Null)
+    assert vit.next()?.is_none()
+}
+
+test "service_cov_with_array_index_and_subscribe_cancel" {
+    let dev: ObjectIdentifier = ObjectIdentifier.new(OBJ_DEVICE, 50u32)?
+    let obj: ObjectIdentifier = ObjectIdentifier.new(OBJ_MULTI_STATE_VALUE, 3u32)?
+
+    let w: BacnetWriter = BacnetWriter.new()
+    w.write_context_unsigned(0u32, 5u32)?
+    w.write_context_object_id(1u32, dev)?
+    w.write_context_object_id(2u32, obj)?
+    w.write_context_unsigned(3u32, 0u32)?
+    w.write_opening_tag(4u32)?
+    w.write_context_enumerated(0u32, PROP_STATE_TEXT)?
+    w.write_context_unsigned(1u32, 2u32)?
+    w.write_opening_tag(2u32)?
+    w.write_character_string_utf8("Occupied")?
+    w.write_closing_tag(2u32)?
+    w.write_closing_tag(4u32)?
+
+    let cov: CovNotificationView = CovNotificationView.parse(w.view_of())?
+    let pit: CovPropertyIter = cov.properties()
+    let .Some(p) = pit.next()? else { assert false; return }
+    assert p.property_id == PROP_STATE_TEXT && p.array_index == .Some(2u32) && p.priority.is_none()
+    let vit: BacnetValueIter = p.values()
+    if vit.next()? is .Some(.CharacterString { value }) {
+        assert value.to_str()? == "Occupied"
+    } else {
+        assert false
+    }
+
+    // SubscribeCOV cancellation (omits [2] and [3])
+    let wcancel: BacnetWriter = BacnetWriter.new()
+    wcancel.write_subscribe_cov_req(5u32, obj, .None, .None)?
+    let sub: SubscribeCovReqView = SubscribeCovReqView.parse(wcancel.view_of())?
+    assert sub.issue_confirmed_notifications.is_none() && sub.lifetime.is_none()
+}
+
+test "application_value_reserved_tag_does_not_overcapture" {
+    // Application tag 13 (reserved) with 2 content bytes followed by trailing bytes
+    let data: [u8; 4] = [0xD2u8, 0x01u8, 0x02u8, 0xFFu8]
+    let (val, consumed): (BacnetValueView, u64) = decode_application_value(data)?
+    assert consumed == 3u64
+    if val is .Reserved { tag_number, bytes } {
+        assert tag_number == 13u32 && bytes.len() == 3u64 && bytes[2u64] == 0x02u8
+    } else {
+        assert false
+    }
+}

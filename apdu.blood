@@ -1,0 +1,404 @@
+/// Zero-allocation ASHRAE 135 Clause 20.1 APDU (Application Protocol Data Unit) decoder
+/// supporting all 8 BACnet PDU types (`ConfirmedRequest`, `UnconfirmedRequest`, `SimpleAck`,
+/// `ComplexAck`, `SegmentAck`, `Error`, `Reject`, `Abort`).
+namespace bacnet_wire
+
+/// All 8 ASHRAE 135 BACnet APDU PDU types (`0..=7`).
+@derive(Copy, Eq, Show)
+pub enum ApduType {
+    ConfirmedRequest
+    UnconfirmedRequest
+    SimpleAck
+    ComplexAck
+    SegmentAck
+    Error
+    Reject
+    Abort
+}
+
+/// Parse a 4-bit APDU PDU type value (`0..=7`).
+@inline(always)
+pub fn ApduType.from_u8(raw: u8) -> ApduType fails { BacnetError } {
+    match raw {
+        0u8 => .ConfirmedRequest,
+        1u8 => .UnconfirmedRequest,
+        2u8 => .SimpleAck,
+        3u8 => .ComplexAck,
+        4u8 => .SegmentAck,
+        5u8 => .Error,
+        6u8 => .Reject,
+        7u8 => .Abort,
+        _ => fail .UnsupportedApduType { pdu_type: raw },
+    }
+}
+
+/// Return the 4-bit wire code (`0..=7`) for an `ApduType`.
+@inline(always)
+pub fn ApduType.to_u8(t: ApduType) -> u8 {
+    match t {
+        .ConfirmedRequest => 0u8,
+        .UnconfirmedRequest => 1u8,
+        .SimpleAck => 2u8,
+        .ComplexAck => 3u8,
+        .SegmentAck => 4u8,
+        .Error => 5u8,
+        .Reject => 6u8,
+        .Abort => 7u8,
+    }
+}
+
+/// Maximum number of segments accepted in a `ConfirmedRequest` (Clause 20.1.2.4).
+@derive(Copy, Eq, Show)
+pub enum MaxSegments {
+    Unspecified
+    Two
+    Four
+    Eight
+    Sixteen
+    ThirtyTwo
+    SixtyFour
+    GreaterThan64
+}
+
+/// Parse the 3-bit `max-segments-accepted` field (`0..=7`).
+@inline(always)
+pub fn MaxSegments.from_u8(v: u8) -> MaxSegments {
+    match v & 0x07u8 {
+        0u8 => .Unspecified,
+        1u8 => .Two,
+        2u8 => .Four,
+        3u8 => .Eight,
+        4u8 => .Sixteen,
+        5u8 => .ThirtyTwo,
+        6u8 => .SixtyFour,
+        _ => .GreaterThan64,
+    }
+}
+
+/// Convert `MaxSegments` to its 3-bit wire value (`0..=7`).
+@inline(always)
+pub fn MaxSegments.to_u8(m: MaxSegments) -> u8 {
+    match m {
+        .Unspecified => 0u8,
+        .Two => 1u8,
+        .Four => 2u8,
+        .Eight => 3u8,
+        .Sixteen => 4u8,
+        .ThirtyTwo => 5u8,
+        .SixtyFour => 6u8,
+        .GreaterThan64 => 7u8,
+    }
+}
+
+/// Maximum APDU response length accepted in a `ConfirmedRequest` (Clause 20.1.2.5).
+@derive(Copy, Eq, Show)
+pub enum MaxApduSize {
+    Up50
+    Up128
+    Up206
+    Up480
+    Up1024
+    Up1476
+}
+
+/// Parse the 4-bit `max-APDU-length-accepted` field (`0..=5`; reserved values fall back to `Up50`).
+@inline(always)
+pub fn MaxApduSize.from_u8(v: u8) -> MaxApduSize {
+    match v & 0x0Fu8 {
+        0u8 => .Up50,
+        1u8 => .Up128,
+        2u8 => .Up206,
+        3u8 => .Up480,
+        4u8 => .Up1024,
+        5u8 => .Up1476,
+        _ => .Up50,
+    }
+}
+
+/// Convert `MaxApduSize` to its 4-bit wire value (`0..=5`).
+@inline(always)
+pub fn MaxApduSize.to_u8(m: MaxApduSize) -> u8 {
+    match m {
+        .Up50 => 0u8,
+        .Up128 => 1u8,
+        .Up206 => 2u8,
+        .Up480 => 3u8,
+        .Up1024 => 4u8,
+        .Up1476 => 5u8,
+    }
+}
+
+/// Return the maximum APDU octet count represented by `MaxApduSize`.
+@inline(always)
+pub fn MaxApduSize.max_octets(m: MaxApduSize) -> u32 {
+    match m {
+        .Up50 => 50u32,
+        .Up128 => 128u32,
+        .Up206 => 206u32,
+        .Up480 => 480u32,
+        .Up1024 => 1024u32,
+        .Up1476 => 1476u32,
+    }
+}
+
+/// Segmentation and reply flags for encoding a `ConfirmedRequest` APDU.
+@derive(Copy, Eq, Show)
+pub struct ConfirmedReqFlags {
+    pub segmented: bool
+    pub more_follows: bool
+    pub segmented_response_accepted: bool
+}
+
+/// Unsegmented confirmed request accepting segmented responses.
+@inline(always)
+pub fn ConfirmedReqFlags.unsegmented(seg_resp_accepted: bool) -> ConfirmedReqFlags {
+    ConfirmedReqFlags {
+        segmented: false,
+        more_follows: false,
+        segmented_response_accepted: seg_resp_accepted,
+    }
+}
+
+/// Segmentation flags for encoding a `ComplexAck` APDU.
+@derive(Copy, Eq, Show)
+pub struct ComplexAckFlags {
+    pub segmented: bool
+    pub more_follows: bool
+}
+
+/// Unsegmented complex ACK flags.
+@inline(always)
+pub fn ComplexAckFlags.unsegmented() -> ComplexAckFlags {
+    ComplexAckFlags { segmented: false, more_follows: false }
+}
+
+/// Direction and acknowledgment flags for encoding a `SegmentAck` APDU.
+@derive(Copy, Eq, Show)
+pub struct SegmentAckFlags {
+    pub negative: bool
+    pub server: bool
+}
+
+/// Zero-allocation borrowed view of any ASHRAE 135 BACnet APDU (all 8 PDU types).
+@derive(Copy, Eq)
+pub enum ApduView {
+    ConfirmedRequest {
+        segmented: bool
+        more_follows: bool
+        segmented_response_accepted: bool
+        max_segments: MaxSegments
+        max_response_size: MaxApduSize
+        invoke_id: u8
+        sequence_number: Option<u8>
+        proposed_window_size: Option<u8>
+        service_choice: u8
+        service_data: [u8]
+    }
+    UnconfirmedRequest {
+        service_choice: u8
+        service_data: [u8]
+    }
+    SimpleAck {
+        invoke_id: u8
+        service_choice: u8
+    }
+    ComplexAck {
+        segmented: bool
+        more_follows: bool
+        invoke_id: u8
+        sequence_number: Option<u8>
+        proposed_window_size: Option<u8>
+        service_choice: u8
+        service_data: [u8]
+    }
+    SegmentAck {
+        negative: bool
+        server: bool
+        invoke_id: u8
+        sequence_number: u8
+        window_size: u8
+    }
+    Error {
+        invoke_id: u8
+        service_choice: u8
+        error_class: u32
+        error_code: u32
+    }
+    Reject {
+        invoke_id: u8
+        reject_reason: u8
+    }
+    Abort {
+        server: bool
+        invoke_id: u8
+        abort_reason: u8
+    }
+}
+
+/// Return the `ApduType` discriminator of an `ApduView`.
+@inline(always)
+pub fn ApduView.pdu_type(apdu: ApduView) -> ApduType {
+    match apdu {
+        .ConfirmedRequest { .. } => .ConfirmedRequest,
+        .UnconfirmedRequest { .. } => .UnconfirmedRequest,
+        .SimpleAck { .. } => .SimpleAck,
+        .ComplexAck { .. } => .ComplexAck,
+        .SegmentAck { .. } => .SegmentAck,
+        .Error { .. } => .Error,
+        .Reject { .. } => .Reject,
+        .Abort { .. } => .Abort,
+    }
+}
+
+/// Parse any BACnet APDU (all 8 PDU types) from `data` with 0 heap allocations.
+pub fn ApduView.parse(data: [u8]) -> ApduView fails { BacnetError } {
+    let total: u64 = data.len()
+    if total == 0u64 {
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    let pdu0: u8 = data[0u64]
+    let pdu_type: ApduType = ApduType.from_u8((pdu0 >> 4u8) & 0x0Fu8)?
+
+    match pdu_type {
+        .ConfirmedRequest => {
+            let segmented: bool = (pdu0 & 0x08u8) != 0u8
+            let more_follows: bool = (pdu0 & 0x04u8) != 0u8
+            let seg_resp_accepted: bool = (pdu0 & 0x02u8) != 0u8
+            let min_len: u64 = if segmented { 6u64 } else { 4u64 }
+            if total < min_len {
+                fail .Truncated { needed: min_len, available: total }
+            }
+            let max_info: u8 = data[1u64]
+            let max_segments: MaxSegments = MaxSegments.from_u8((max_info >> 4u8) & 0x07u8)
+            let max_response_size: MaxApduSize = MaxApduSize.from_u8(max_info & 0x0Fu8)
+            let invoke_id: u8 = data[2u64]
+            let pos: u64 = 3u64
+            let seq_num: Option<u8> = .None
+            let win_size: Option<u8> = .None
+            if segmented {
+                seq_num = .Some(data[pos])
+                win_size = .Some(data[pos + 1u64])
+                pos += 2u64
+            }
+            let service_choice: u8 = data[pos]
+            pos += 1u64
+            .ConfirmedRequest {
+                segmented: segmented,
+                more_follows: more_follows,
+                segmented_response_accepted: seg_resp_accepted,
+                max_segments: max_segments,
+                max_response_size: max_response_size,
+                invoke_id: invoke_id,
+                sequence_number: seq_num,
+                proposed_window_size: win_size,
+                service_choice: service_choice,
+                service_data: data[pos..total],
+            }
+        },
+        .UnconfirmedRequest => {
+            if total < 2u64 {
+                fail .Truncated { needed: 2u64, available: total }
+            }
+            .UnconfirmedRequest {
+                service_choice: data[1u64],
+                service_data: data[2u64..total],
+            }
+        },
+        .SimpleAck => {
+            if total < 3u64 {
+                fail .Truncated { needed: 3u64, available: total }
+            }
+            .SimpleAck {
+                invoke_id: data[1u64],
+                service_choice: data[2u64],
+            }
+        },
+        .ComplexAck => {
+            let segmented: bool = (pdu0 & 0x08u8) != 0u8
+            let more_follows: bool = (pdu0 & 0x04u8) != 0u8
+            let min_len: u64 = if segmented { 5u64 } else { 3u64 }
+            if total < min_len {
+                fail .Truncated { needed: min_len, available: total }
+            }
+            let invoke_id: u8 = data[1u64]
+            let pos: u64 = 2u64
+            let seq_num: Option<u8> = .None
+            let win_size: Option<u8> = .None
+            if segmented {
+                seq_num = .Some(data[pos])
+                win_size = .Some(data[pos + 1u64])
+                pos += 2u64
+            }
+            let service_choice: u8 = data[pos]
+            pos += 1u64
+            .ComplexAck {
+                segmented: segmented,
+                more_follows: more_follows,
+                invoke_id: invoke_id,
+                sequence_number: seq_num,
+                proposed_window_size: win_size,
+                service_choice: service_choice,
+                service_data: data[pos..total],
+            }
+        },
+        .SegmentAck => {
+            if total < 4u64 {
+                fail .Truncated { needed: 4u64, available: total }
+            }
+            .SegmentAck {
+                negative: (pdu0 & 0x02u8) != 0u8,
+                server: (pdu0 & 0x01u8) != 0u8,
+                invoke_id: data[1u64],
+                sequence_number: data[2u64],
+                window_size: data[3u64],
+            }
+        },
+        .Error => {
+            if total < 5u64 {
+                fail .Truncated { needed: 5u64, available: total }
+            }
+            let invoke_id: u8 = data[1u64]
+            let service_choice: u8 = data[2u64]
+            let pos: u64 = 3u64
+            // Standard ASHRAE 135 BACnet-Error carries two application-tagged Enumerated values
+            // (or an opening context tag [0] wrapping them for composite errors like WritePropertyMultipleError).
+            let (first_tag, first_tag_len): (BacnetTag, u64) = BacnetTag.decode(data[pos..total])?
+            let wrapped: bool = first_tag.class == .Context && first_tag.number == 0u32 && first_tag.is_opening()
+            if wrapped {
+                pos += first_tag_len
+            }
+            let (err_class, c1): (u32, u64) = decode_enumerated(data[pos..total])?
+            pos += c1
+            let (err_code, c2): (u32, u64) = decode_enumerated(data[pos..total])?
+            pos += c2
+            if wrapped {
+                let _ = decode_closing_tag(data[pos..total], 0u32)?
+            }
+            .Error {
+                invoke_id: invoke_id,
+                service_choice: service_choice,
+                error_class: err_class,
+                error_code: err_code,
+            }
+        },
+        .Reject => {
+            if total < 3u64 {
+                fail .Truncated { needed: 3u64, available: total }
+            }
+            .Reject {
+                invoke_id: data[1u64],
+                reject_reason: data[2u64],
+            }
+        },
+        .Abort => {
+            if total < 3u64 {
+                fail .Truncated { needed: 3u64, available: total }
+            }
+            .Abort {
+                server: (pdu0 & 0x01u8) != 0u8,
+                invoke_id: data[1u64],
+                abort_reason: data[2u64],
+            }
+        },
+    }
+}

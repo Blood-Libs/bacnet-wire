@@ -1,0 +1,27 @@
+/// Pure Blood ASHRAE 135 BACnet binary wire protocol codec:
+/// - BVLC / BACnet-IP (`0x81`, ASHRAE 135 Annex J): all 13 BVLC functions, BDT/FDT entry views,
+///   `ForwardedNpdu` originating IPv4+port, zero-alloc `BvlcFrameView` and `BvlcStreamIter`
+/// - NPDU Network Layer (ASHRAE 135 Clause 6): version `0x01`, control flags, routing fields
+///   (`DNET`/`DLEN`/`DADR`, `SNET`/`SLEN`/`SADR`, `HopCount`), and network layer messages
+///   (`Who-Is-Router-To-Network`, `I-Am-Router-To-Network`, `What-Is-Network-Number`, etc.)
+/// - APDU Application Layer (ASHRAE 135 Clause 20.1): all 8 PDU types (`ConfirmedRequest`,
+///   `UnconfirmedRequest`, `SimpleAck`, `ComplexAck`, `SegmentAck`, `Error`, `Reject`, `Abort`)
+///   with segmentation fields, service choices, error classes/codes, and reject/abort reasons
+/// - ASN.1 BACnet Application & Context Tag Engine (ASHRAE 135 Clause 20.2): extended tags `0..=254`,
+///   extended lengths (`5..=253`, 16-bit `254`, 32-bit `255`), opening/closing constructed tags,
+///   all 13 primitive BACnet data types (`Null`, `Boolean`, `Unsigned`, `Signed`, `Real`, `Double`,
+///   `OctetString`, `CharacterString` UTF-8/ISO-8859-1/UCS-2/UCS-4/DBCS/JIS, `BitString`,
+///   `Enumerated`, `Date`, `Time`, `ObjectIdentifier` 10b type + 22b instance), and zero-alloc
+///   `BacnetTagIter` + `BacnetValueIter` proven under `@budget(max_heap_allocs: 0)`
+/// - Core ASHRAE 135 Services (`Who-Is`, `I-Am`, `ReadProperty`, `WriteProperty`,
+///   `ReadPropertyMultiple`, `COVNotification`, `SubscribeCOV`, `TimeSynchronization`)
+/// - Canonical zero-alloc `SliceBacnetWriter` (`mut [u8]`) and growable `BacnetWriter`
+///   (`std.bytes.Bytes`) with automatic 16-bit BVLC length backpatching.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "bacnet_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

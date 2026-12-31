@@ -1,0 +1,321 @@
+/// Zero-allocation ASHRAE 135 Clause 6 NPDU (Network Protocol Data Unit) decoder,
+/// control flags, routing address views (`DNET`/`DLEN`/`DADR`, `SNET`/`SLEN`/`SADR`, `HopCount`),
+/// and network layer message views.
+namespace bacnet_wire
+
+/// NPDU control octet wrapper (ASHRAE 135 Clause 6.2.2).
+@derive(Copy, Eq, Show)
+pub struct NpduControl {
+    pub raw: u8
+}
+
+/// Construct an `NpduControl` directly from its wire byte.
+@inline(always)
+pub fn NpduControl.from_byte(raw: u8) -> NpduControl {
+    NpduControl { raw: raw }
+}
+
+/// Construct a default `NpduControl` with the given 2-bit priority (`0..=3`).
+@inline(always)
+pub fn NpduControl.new(priority: u8) -> NpduControl {
+    NpduControl { raw: priority & NPDU_CTRL_PRIORITY_MASK }
+}
+
+/// Return a copy of `c` with bit 7 (Network Layer Message) set.
+@inline(always)
+pub fn NpduControl.with_network_msg(c: NpduControl) -> NpduControl {
+    NpduControl { raw: c.raw | NPDU_CTRL_NETWORK_MSG }
+}
+
+/// Return a copy of `c` with bit 5 (Destination Specifier Present) set.
+@inline(always)
+pub fn NpduControl.with_dest(c: NpduControl) -> NpduControl {
+    NpduControl { raw: c.raw | NPDU_CTRL_DEST_SPEC }
+}
+
+/// Return a copy of `c` with bit 3 (Source Specifier Present) set.
+@inline(always)
+pub fn NpduControl.with_src(c: NpduControl) -> NpduControl {
+    NpduControl { raw: c.raw | NPDU_CTRL_SRC_SPEC }
+}
+
+/// Return a copy of `c` with bit 2 (Data Expecting Reply) set.
+@inline(always)
+pub fn NpduControl.with_expecting_reply(c: NpduControl) -> NpduControl {
+    NpduControl { raw: c.raw | NPDU_CTRL_EXPECTING_REPLY }
+}
+
+/// Default local APDU control byte (normal priority, no routing).
+@inline(always)
+pub fn NpduControl.local(expecting_reply: bool, priority: u8) -> NpduControl {
+    let base: NpduControl = NpduControl.new(priority)
+    if expecting_reply { base.with_expecting_reply() } else { base }
+}
+
+/// True when bit 7 is set (NPDU carries a Network Layer Message instead of an APDU).
+@inline(always)
+pub fn NpduControl.is_network_msg(c: NpduControl) -> bool {
+    (c.raw & NPDU_CTRL_NETWORK_MSG) != 0u8
+}
+
+/// True when bit 5 is set (`DNET`/`DLEN`/`DADR` and `HopCount` are present).
+@inline(always)
+pub fn NpduControl.has_dest(c: NpduControl) -> bool {
+    (c.raw & NPDU_CTRL_DEST_SPEC) != 0u8
+}
+
+/// True when bit 3 is set (`SNET`/`SLEN`/`SADR` are present).
+@inline(always)
+pub fn NpduControl.has_src(c: NpduControl) -> bool {
+    (c.raw & NPDU_CTRL_SRC_SPEC) != 0u8
+}
+
+/// True when bit 2 is set (expecting a reply / confirmed request or segmented response).
+@inline(always)
+pub fn NpduControl.expecting_reply(c: NpduControl) -> bool {
+    (c.raw & NPDU_CTRL_EXPECTING_REPLY) != 0u8
+}
+
+/// Return the 2-bit network priority (`0..=3`).
+@inline(always)
+pub fn NpduControl.priority(c: NpduControl) -> u8 {
+    c.raw & NPDU_CTRL_PRIORITY_MASK
+}
+
+/// Return true if reserved bits 6 or 4 (`0x50`) are non-zero.
+@inline(always)
+pub fn NpduControl.has_reserved_bits(c: NpduControl) -> bool {
+    (c.raw & NPDU_CTRL_RESERVED_MASK) != 0u8
+}
+
+/// Zero-allocation borrowed BACnet network address (`DNET`/`DADR` or `SNET`/`SADR`).
+@derive(Copy, Eq)
+pub struct NetworkAddrView {
+    pub net: u16
+    pub addr: [u8]
+}
+
+/// Return true if this address targets the global broadcast network (`0xFFFF`).
+@inline(always)
+pub fn NetworkAddrView.is_global_broadcast(a: NetworkAddrView) -> bool {
+    a.net == NETWORK_BROADCAST
+}
+
+/// Return true if this address is a broadcast on its network (`addr.len() == 0`).
+@inline(always)
+pub fn NetworkAddrView.is_broadcast(a: NetworkAddrView) -> bool {
+    a.net == NETWORK_BROADCAST || a.addr.is_empty()
+}
+
+/// Return true if this address refers to the local network (`0`).
+@inline(always)
+pub fn NetworkAddrView.is_local(a: NetworkAddrView) -> bool {
+    a.net == NETWORK_LOCAL
+}
+
+/// ASHRAE 135 Clause 6.2.4 Network Layer Message Types.
+@derive(Copy, Eq, Show)
+pub enum NetworkMessageType {
+    WhoIsRouterToNetwork
+    IAmRouterToNetwork
+    ICouldBeRouterToNetwork
+    RejectMessageToNetwork
+    RouterBusyToNetwork
+    RouterAvailableToNetwork
+    InitializeRoutingTable
+    InitializeRoutingTableAck
+    EstablishConnectionToNetwork
+    DisconnectConnectionToNetwork
+    WhatIsNetworkNumber
+    NetworkNumberIs
+    Proprietary { code: u8 }
+}
+
+/// Parse a network layer message type byte (`0x00..=0x09`, `0x12`, `0x13`, or vendor `0x80..=0xFF`).
+pub fn NetworkMessageType.from_u8(b: u8) -> NetworkMessageType fails { BacnetError } {
+    match b {
+        0x00u8 => .WhoIsRouterToNetwork,
+        0x01u8 => .IAmRouterToNetwork,
+        0x02u8 => .ICouldBeRouterToNetwork,
+        0x03u8 => .RejectMessageToNetwork,
+        0x04u8 => .RouterBusyToNetwork,
+        0x05u8 => .RouterAvailableToNetwork,
+        0x06u8 => .InitializeRoutingTable,
+        0x07u8 => .InitializeRoutingTableAck,
+        0x08u8 => .EstablishConnectionToNetwork,
+        0x09u8 => .DisconnectConnectionToNetwork,
+        0x12u8 => .WhatIsNetworkNumber,
+        0x13u8 => .NetworkNumberIs,
+        _ => {
+            if b >= 0x80u8 {
+                .Proprietary { code: b }
+            } else {
+                fail .InvalidNetworkMessageType { msg_type: b }
+            }
+        },
+    }
+}
+
+/// Convert a `NetworkMessageType` back to its wire octet.
+@inline(always)
+pub fn NetworkMessageType.to_u8(t: NetworkMessageType) -> u8 {
+    match t {
+        .WhoIsRouterToNetwork => 0x00u8,
+        .IAmRouterToNetwork => 0x01u8,
+        .ICouldBeRouterToNetwork => 0x02u8,
+        .RejectMessageToNetwork => 0x03u8,
+        .RouterBusyToNetwork => 0x04u8,
+        .RouterAvailableToNetwork => 0x05u8,
+        .InitializeRoutingTable => 0x06u8,
+        .InitializeRoutingTableAck => 0x07u8,
+        .EstablishConnectionToNetwork => 0x08u8,
+        .DisconnectConnectionToNetwork => 0x09u8,
+        .WhatIsNetworkNumber => 0x12u8,
+        .NetworkNumberIs => 0x13u8,
+        .Proprietary { code } => code,
+    }
+}
+
+/// Zero-allocation view of a BACnet Network Layer Message (when `NPDU.control.is_network_msg()`).
+@derive(Copy, Eq)
+pub struct NetworkMessageView {
+    pub message_type: NetworkMessageType
+    /// Present (`Some(vendor_id)`) for proprietary message types `0x80..=0xFF` (Clause 6.2.4).
+    pub vendor_id: Option<u16>
+    /// Raw message payload following message type (and optional 2-byte vendor ID).
+    pub data: [u8]
+}
+
+/// Parse a Network Layer Message payload (`0` alloc).
+pub fn NetworkMessageView.parse(data: [u8]) -> NetworkMessageView fails { BacnetError } {
+    if data.is_empty() {
+        fail .Truncated { needed: 1u64, available: 0u64 }
+    }
+    let mt: NetworkMessageType = NetworkMessageType.from_u8(data[0u64])?
+    if mt is .Proprietary { .. } {
+        if data.len() < 3u64 {
+            fail .Truncated { needed: 3u64, available: data.len() }
+        }
+        let vid: u16 = std.bytes.load_u16_be(data, 1u64)
+        NetworkMessageView {
+            message_type: mt,
+            vendor_id: .Some(vid),
+            data: data[3u64..data.len()],
+        }
+    } else {
+        NetworkMessageView {
+            message_type: mt,
+            vendor_id: .None,
+            data: data[1u64..data.len()],
+        }
+    }
+}
+
+/// Zero-allocation borrowed view of a parsed BACnet NPDU and its encapsulated payload.
+@derive(Eq)
+pub struct NpduView {
+    pub version: u8
+    pub control: NpduControl
+    pub destination: Option<NetworkAddrView>
+    pub source: Option<NetworkAddrView>
+    pub hop_count: Option<u8>
+    /// Number of bytes occupied by the NPDU header itself.
+    pub header_len: u64
+    /// Remaining bytes after the NPDU header (either APDU bytes or Network Layer Message bytes).
+    pub payload: [u8]
+}
+
+/// Parse an NPDU from `data` with strict ASHRAE 135 Clause 6.2.2 validation (`0` alloc).
+pub fn NpduView.parse(data: [u8]) -> NpduView fails { BacnetError } {
+    let total: u64 = data.len()
+    if total < 2u64 {
+        fail .Truncated { needed: 2u64, available: total }
+    }
+    let version: u8 = data[0u64]
+    if version != NPDU_VERSION {
+        fail .InvalidNpduVersion { version: version }
+    }
+    let control: NpduControl = NpduControl.from_byte(data[1u64])
+    if control.has_reserved_bits() {
+        fail .ReservedNpduControlBits { control: control.raw }
+    }
+
+    let pos: u64 = 2u64
+    let destination: Option<NetworkAddrView> = if control.has_dest() {
+        if pos + 3u64 > total {
+            fail .Truncated { needed: pos + 3u64, available: total }
+        }
+        let dnet: u16 = std.bytes.load_u16_be(data, pos)
+        let dlen: u64 = data[pos + 2u64].to_u64()
+        pos += 3u64
+        if pos + dlen > total {
+            fail .Truncated { needed: pos + dlen, available: total }
+        }
+        let dadr: [u8] = data[pos..pos + dlen]
+        pos += dlen
+        .Some(NetworkAddrView { net: dnet, addr: dadr })
+    } else {
+        .None
+    }
+
+    let source: Option<NetworkAddrView> = if control.has_src() {
+        if pos + 3u64 > total {
+            fail .Truncated { needed: pos + 3u64, available: total }
+        }
+        let snet: u16 = std.bytes.load_u16_be(data, pos)
+        let slen: u8 = data[pos + 2u64]
+        if snet == NETWORK_LOCAL || snet == NETWORK_BROADCAST || slen == 0u8 {
+            fail .InvalidNpduAddress { reason: 1u8 }
+        }
+        let slen64: u64 = slen.to_u64()
+        pos += 3u64
+        if pos + slen64 > total {
+            fail .Truncated { needed: pos + slen64, available: total }
+        }
+        let sadr: [u8] = data[pos..pos + slen64]
+        pos += slen64
+        .Some(NetworkAddrView { net: snet, addr: sadr })
+    } else {
+        .None
+    }
+
+    let hop_count: Option<u8> = if control.has_dest() {
+        if pos >= total {
+            fail .Truncated { needed: pos + 1u64, available: total }
+        }
+        let hc: u8 = data[pos]
+        pos += 1u64
+        .Some(hc)
+    } else {
+        .None
+    }
+
+    NpduView {
+        version: version,
+        control: control,
+        destination: destination,
+        source: source,
+        hop_count: hop_count,
+        header_len: pos,
+        payload: data[pos..total],
+    }
+}
+
+/// If this NPDU carries a Network Layer Message, parse and return its zero-alloc view.
+pub fn NpduView.network_message(n: NpduView) -> Option<NetworkMessageView> fails { BacnetError } {
+    if !n.control.is_network_msg() {
+        return .None
+    }
+    let msg: NetworkMessageView = NetworkMessageView.parse(n.payload)?
+    .Some(msg)
+}
+
+/// If this NPDU carries an APDU (not a network layer message), return its raw APDU slice.
+@inline(always)
+pub fn NpduView.apdu_bytes(n: NpduView) -> Option<[u8]> {
+    if n.control.is_network_msg() {
+        .None
+    } else {
+        .Some(n.payload)
+    }
+}

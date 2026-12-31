@@ -1,0 +1,163 @@
+# `bacnet_wire` — Pure Blood Zero-Alloc ASHRAE 135 BACnet Wire Codec
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bacnet-wire@v0.1.0 --name bacnet_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, zero-allocation **ASHRAE Standard 135 BACnet** building automation / HVAC / BMS
+binary wire protocol codec in pure **Blood `v0.0.26`**, interoperable byte-for-byte with
+`bacnet-rs 0.4.0` and compliant BACnet/IP controllers, BBMDs, routers, and BMS gateways.
+
+Core capabilities:
+
+- **BVLC / BACnet-IP Layer (`bvlc.blood`, Annex J):**
+  - Strict `0x81` type validation, all 13 BVLC function codes (`Result`,
+    `WriteBroadcastDistributionTable`, `ReadBroadcastDistributionTable`,
+    `ReadBroadcastDistributionTableAck`, `ForwardedNpdu`, `RegisterForeignDevice`,
+    `ReadForeignDeviceTable`, `ReadForeignDeviceTableAck`, `DeleteForeignDeviceTableEntry`,
+    `DistributeBroadcastToNetwork`, `OriginalUnicastNpdu`, `OriginalBroadcastNpdu`,
+    `SecureBvll`).
+  - Zero-allocation `BvlcFrameView`, `BvlcStreamIter`, `BvlcOriginAddr`, `BdtEntry`, and
+    `FdtEntry` views.
+- **NPDU Network Layer (`npdu.blood`, Clause 6):**
+  - Protocol version `0x01`, `NpduControl` bit flags (`is_network_msg`, `has_dest`, `has_src`,
+    `expecting_reply`, 2-bit `priority`, strict reserved-bit validation `0x50 == 0`).
+  - Full routing fields (`DNET`/`DLEN`/`DADR`, `SNET`/`SLEN`/`SADR`, `HopCount`) and Network
+    Layer Message views (`Who-Is-Router-To-Network`, `I-Am-Router-To-Network`,
+    `I-Could-Be-Router-To-Network`, `Reject-Message-To-Network`, `Router-Busy-To-Network`,
+    `Router-Available-To-Network`, `Initialize-Routing-Table` + Ack,
+    `Establish/Disconnect-Connection-To-Network`, `What-Is-Network-Number`,
+    `Network-Number-Is`, plus vendor-proprietary `0x80..=0xFF` with 16-bit Vendor ID).
+- **APDU Application Layer (`apdu.blood`, Clause 20.1):**
+  - All 8 BACnet PDU types: `ConfirmedRequest`, `UnconfirmedRequest`, `SimpleAck`,
+    `ComplexAck`, `SegmentAck`, `Error`, `Reject`, `Abort`.
+  - Complete segmentation header fields (`segmented`, `more_follows`,
+    `segmented_response_accepted`, `MaxSegments`, `MaxApduSize`, `invoke_id`,
+    `sequence_number`, `proposed_window_size`), Confirmed/Unconfirmed service choices,
+    standard and `[0]`-wrapped Error class/code decoding, Reject reasons, and Abort reasons.
+- **ASN.1 BACnet Application & Context Tag Engine (`encoding.blood`, Clause 20.2):**
+  - Full tag framing: tag numbers `0..=254` (extended tag `0x0F`, rejecting reserved `0xFF`),
+    extended lengths (`5..=253`, 16-bit `254`, 32-bit `255`), opening (`6`) and closing (`7`)
+    constructed tags with depth-tracked body scanning (`MAX_TAG_DEPTH = 32`).
+  - All 13 primitive BACnet datatypes: `Null`, `Boolean` (App LVT & Context 1-octet),
+    `Unsigned` (`u32`/`u64` minimal big-endian), `Signed` (`i32`/`i64` minimal two's
+    complement), `Real` (IEEE 754 f32), `Double` (IEEE 754 f64), `OctetString`,
+    `CharacterString` (UTF-8, ISO-8859-1, UCS-2 BE with surrogate pairs, UCS-4 BE, DBCS,
+    JIS X 0208), `BitString`, `Enumerated`, `Date` (`1900..=2154` + `255` wildcard), `Time`,
+    and `ObjectIdentifier` (`10-bit type`, `22-bit instance`).
+  - Zero-allocation `BacnetTagIter` and `BacnetValueIter` proven under
+    `@budget(max_heap_allocs: 0)`.
+- **Core Services & Zero-Alloc Writers (`service.blood`, `writer.blood`):**
+  - Zero-allocation views and iterators for `Who-Is`, `I-Am`, `ReadProperty` (Req & Ack),
+    `WriteProperty` (Req), `ReadPropertyMultiple` (Req & Ack with per-property `[5]` errors),
+    `COVNotification` (Confirmed & Unconfirmed), `SubscribeCOV`, and `TimeSynchronization`.
+  - Canonical zero-allocation `SliceBacnetWriter` (directly into `mut [u8]`) and growable
+    `BacnetWriter` (`std.bytes.Bytes`) with automatic 16-bit Big-Endian BVLC length
+    backpatching and bit-for-bit round-trip parity.
+
+Design highlights:
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external
+  dependencies (`std` only), zero I/O — compiles identically to native LLVM, BIR VM, and
+  freestanding `wasm32-unknown-unknown` with **0 host imports**.
+- **Zero lint findings:** Passes `blood check`, `blood test --engine vm` (44 test suites
+  including `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property tests, and zero-trap
+  fuzzing), and `blood lint` with `0 lint findings` and zero suppressions.
+
+## Installation
+
+Add `bacnet_wire` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_bms_gateway"
+    src: "."
+    deps: [
+        Dep { name: "bacnet_wire", git: "https://github.com/Blood-Libs/bacnet-wire", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Zero-Alloc Layered Decode (`BVLC -> NPDU -> APDU -> Service -> ASN.1`, `0` Heap Allocs)
+
+```blood
+let frame: bacnet_wire.BvlcFrameView = bacnet_wire.BvlcFrameView.parse(wire_bytes)?
+if frame.npdu_bytes() is .Some(npdu_raw) {
+    let npdu: bacnet_wire.NpduView = bacnet_wire.NpduView.parse(npdu_raw)?
+    if npdu.apdu_bytes() is .Some(apdu_raw) {
+        let apdu: bacnet_wire.ApduView = bacnet_wire.ApduView.parse(apdu_raw)?
+        if apdu is .ComplexAck { service_choice, service_data, .. } {
+            if service_choice == bacnet_wire.CONFIRMED_READ_PROPERTY {
+                let ack: bacnet_wire.ReadPropertyAckView = bacnet_wire.ReadPropertyAckView.parse(service_data)?
+                let vals: bacnet_wire.BacnetValueIter = ack.values()
+                loop {
+                    let .Some(v) = vals.next()? else { break }
+                    match v {
+                        .Real { bits } => { let _ = std.f32.from_bits(bits) },
+                        .CharacterString { value } => { let _ = value.data.len() },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+### Zero-Alloc Encoding with `SliceBacnetWriter`
+
+```blood
+let buf: [u8; 128] = [0u8; 128]
+let w: bacnet_wire.SliceBacnetWriter = bacnet_wire.SliceBacnetWriter.new()
+let mark: u64 = w.begin_bvlc(mut buf, .OriginalUnicastNpdu)?
+w.write_npdu_local(mut buf, true, bacnet_wire.NPDU_PRIORITY_NORMAL)?
+w.write_apdu_confirmed_request_header(
+    mut buf,
+    bacnet_wire.ConfirmedReqFlags.unsegmented(true),
+    .Sixteen,
+    .Up1476,
+    1u8,
+    .None,
+    .None,
+    bacnet_wire.CONFIRMED_READ_PROPERTY,
+)?
+let ai1: bacnet_wire.ObjectIdentifier = bacnet_wire.ObjectIdentifier.new(bacnet_wire.OBJ_ANALOG_INPUT, 1u32)?
+w.write_read_property_req(mut buf, ai1, bacnet_wire.PROP_PRESENT_VALUE, .None)?
+w.end_bvlc(mut buf, mark)?
+let encoded_len: u64 = w.written_len()
+```
+
+## Parity & Coverage vs Upstream (`bacnet-rs 0.4.0` / ASHRAE 135)
+
+| Feature / Area | `bacnet_wire` `v0.1.0` | Upstream `bacnet-rs 0.4.0` | Notes |
+|---|---|---|---|
+| BVLC / BACnet-IP (`0x81`, all 13 functions) | Complete (`BvlcFrameView`, `BvlcStreamIter`, BDT/FDT) | `BvlcHeader::decode` (4-byte header only in `no_std`) | `bacnet_wire` parses full payloads for all 13 functions |
+| NPDU (`DNET`/`SNET`/`HopCount`, Network Messages) | Complete (`0` alloc `NpduView` + proprietary vendor IDs) | Complete (`Npdu::decode`, heap-allocated `Vec<u8>`) | `bacnet_wire` validates reserved control bits `0x50 == 0` |
+| APDU (all 8 PDU types + segmentation) | Complete (`0` alloc `ApduView`) | Complete (`Apdu::decode`, heap-allocated `service_data`) | Standard & `[0]`-wrapped Error PDU supported |
+| ASN.1 Tag Framing (`0..=254`, ext lengths, open/close) | Complete (`BacnetTag`, `BacnetTagIter`, `MAX_TAG_DEPTH = 32`) | Complete (`Tag::decode`, `EncodingStream`, `DecodingStream`) | Bit-for-bit parity on all ASHRAE 135 Clause 20.2 examples |
+| All 13 BACnet Primitives + 6 CharacterString Charsets | Complete (`0` alloc views + UTF-8/Latin-1/UCS-2/UCS-4 decode) | Complete (`legacy-charsets` optional for non-ASCII DBCS/JIS) | DBCS/JIS preserve raw wire bytes losslessly; ASCII decoded |
+| Core Services (`WhoIs`, `IAm`, `RP`, `WP`, `RPM`, `COV`, `SubCOV`, `TimeSync`) | Complete decode & encode (`0` alloc views & iterators) | Decode for `WhoIs`, `IAm`, `RP`, `WP`, `RPM Ack`, `COV`, `TimeSync`; encode-only for `RPM Req` & `SubscribeCOV` | `bacnet_wire` adds zero-alloc `RPM Req` & `SubscribeCOV` decode |
+| Zero-Alloc Wire Codec (`@budget(max_heap_allocs: 0)`) | Proven on decode + `SliceBacnetWriter` encode | Heap-allocating (`alloc::vec::Vec`, `String`) | Zero heap allocations on entire frame stream |
+| Freestanding `wasm32-unknown-unknown` (`0` host imports) | Supported (`caps: []`, `0` deps) | Supported via `--no-default-features --features no-std` | Both compile freestanding with 0 host imports |
+| UDP Socket Client, MS/TP RS-485, Object Database | Out of scope (pure wire codec `v0.1.0`) | Included behind `std` feature (`socket2`, `if-addrs`, `jiff`) | Transport/I/O intentionally decoupled from pure wire layer |
+
+## Known Limitations
+
+- `bacnet_wire` `v0.1.0` implements the pure binary wire layer (`caps: []`); UDP/IP sockets,
+  BBMD state machines, MS/TP serial framing, and in-memory object databases are intentionally
+  outside the pure wire codec scope.
+- For legacy DBCS (`0x01`) and JIS X 0208 (`0x02`) CharacterStrings, raw wire octets and
+  code-page identifiers round-trip losslessly and ASCII bytes decode cleanly; non-ASCII
+  legacy code-page lookup tables (Shift_JIS, CP850, GBK) are not bundled in the zero-dep core.
+- Composite/rare confirmed services (such as `AtomicReadFile`, `AtomicWriteFile`,
+  `ReadRange`, `CreateObject`, `DeleteObject`, `WritePropertyMultiple`, `AcknowledgeAlarm`)
+  can be inspected and built directly using `BacnetTagIter`, `decode_context_*`, and
+  `SliceBacnetWriter` / `BacnetWriter` primitives.
+
+## Credits & License
+
+Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
+Upstream attribution and ASHRAE 135 references are documented in [`NOTICE.md`](NOTICE.md).
