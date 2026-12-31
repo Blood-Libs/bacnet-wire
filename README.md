@@ -157,6 +157,27 @@ let encoded_len: u64 = w.written_len()
   can be inspected and built directly using `BacnetTagIter`, `decode_context_*`, and
   `SliceBacnetWriter` / `BacnetWriter` primitives.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bacnet-rs` 0.4.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`10592968425661107920`), ABBA interleaving, and `5×` liveness gates. Full harness and all 246 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 239-bacnet-wire Benchmark Workload (ASHRAE 135 BACnet/IP Binary Wire Codec)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.282 ms/call | 0.485 ms/call | **Blood 1.72× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1888 KiB | 2384 KiB | -21% |
+| **Native ELF binary** (stripped release) | 166.0 KiB | 356.0 KiB | -53% |
+| **Release build time** (cold) | 2.2s | 7.0s | 3.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.378 ms/call | 0.664 ms/call | **Blood 1.75× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 26.7 KiB / **9.7 KiB** | 76.3 KiB / 28.0 KiB | -65% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 19.2 KiB / **8.1 KiB** | 73.2 KiB / 31.2 KiB | -74% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=44 executed=44 passed=44 failed=0 skipped=0 refused=0` (1.25s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.72× faster natively** (`0.282 ms` vs `0.485 ms`) and **Blood is 1.75× faster in WASM32** (-74% `Oz` gz), with `0 unsafe`, `caps: []`, -53% native ELF, and -21% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 Licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
