@@ -1,0 +1,29 @@
+# bacnet-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep ASHRAE 135 BACnet/IP building-automation wire codec: BVLC, NPDU, all 8 APDU PDUs, ASN.1 tags/primitives, Who-Is/I-Am/RP/WP/RPM/COV services & zero-alloc writers
+
+- Version: v0.1.0
+- Package name: bacnet_wire
+- Install: `blood pkg add github:Blood-Libs/bacnet-wire@v0.1.0 --name bacnet_wire`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/bacnet-wire
+- Docs: https://blood-libs.github.io/bacnet-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.282 ms vs Rust 0.485 ms (1.72x Rust/Blood)
+- WASM32: Blood 0.378 ms vs Rust 0.664 ms
+- Native ELF: Blood 166.0 KiB vs Rust 356.0 KiB (-53%)
+- Peak RSS: Blood 1888 KiB vs Rust 2384 KiB (-21%)
+
+## Modules (8 source files, 7086 LOC, 45 pub fn)
+- `apdu.blood` (404 LOC, 0 pub fn, 7 pub types)
+- `bvlc.blood` (375 LOC, 0 pub fn, 8 pub types)
+- `constants.blood` (589 LOC, 7 pub fn, 275 pub types)
+- `encoding.blood` (1356 LOC, 38 pub fn, 13 pub types)
+- `error.blood` (71 LOC, 0 pub fn, 1 pub types)
+- `npdu.blood` (321 LOC, 0 pub fn, 5 pub types)
+- `service.blood` (628 LOC, 0 pub fn, 19 pub types)
+- `writer.blood` (1487 LOC, 0 pub fn, 2 pub types)
