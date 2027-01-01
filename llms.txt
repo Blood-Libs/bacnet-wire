@@ -27,3 +27,6 @@
 - `npdu.blood` (321 LOC, 0 pub fn, 5 pub types)
 - `service.blood` (628 LOC, 0 pub fn, 19 pub types)
 - `writer.blood` (1487 LOC, 0 pub fn, 2 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
